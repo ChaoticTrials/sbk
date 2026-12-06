@@ -329,7 +329,7 @@ Strip the outer gzip layer using `flate2::read::MultiGzDecoder`. Store raw NBT b
 
 ### 5.5 JSON Preprocessing
 
-Parse with `serde_json` into `serde_json::Value`, serialize compactly with `serde_json::to_vec`. Minification removes only insignificant whitespace: key order is preserved and numeric literals are reproduced with their exact original text (`serde_json` with the `preserve_order` and `arbitrary_precision` features). On reconstruction: write compact bytes directly (Minecraft accepts compact JSON). Files that fail to parse as JSON fall back to `RAW` storage (§3).
+Parse with `serde_json` into `serde_json::Value`, serialize compactly with `serde_json::to_vec`. Minification removes only insignificant whitespace: key order is preserved and numeric literals are reproduced with their exact original text (`serde_json` with the `preserve_order` and `arbitrary_precision` features). On reconstruction: write compact bytes directly (Minecraft accepts compact JSON). Files that fail to parse as JSON, and files in which any object contains the same key more than once (compared after unescaping), fall back to `RAW` storage (§3): parsing into `serde_json::Value` would otherwise silently keep only the last value.
 
 ### 5.6 Frame-Based Solid Blocks
 

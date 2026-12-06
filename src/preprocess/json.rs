@@ -1,4 +1,7 @@
+use std::collections::HashSet;
 use std::path::Path;
+
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
 pub fn preprocess_json(path: &Path) -> anyhow::Result<Vec<u8>> {
     preprocess_json_from_bytes(&std::fs::read(path)?)
@@ -6,8 +9,80 @@ pub fn preprocess_json(path: &Path) -> anyhow::Result<Vec<u8>> {
 
 /// Same as `preprocess_json` but operates on already-loaded bytes.
 pub fn preprocess_json_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    // `serde_json::Value` silently keeps only the last of several equal keys, so
+    // minifying such a file would change its content. Reject it up front; the
+    // caller then stores the file verbatim (RAW group).
+    reject_duplicate_keys(bytes)?;
     let v: serde_json::Value = serde_json::from_slice(bytes)?;
     Ok(serde_json::to_vec(&v)?)
+}
+
+/// Walk the JSON document once and fail if any object contains the same key twice.
+/// Keys are compared after unescaping, so `"a"` and `"\u0061"` count as equal.
+fn reject_duplicate_keys(bytes: &[u8]) -> anyhow::Result<()> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    NoDuplicateKeys.deserialize(&mut de)?;
+    de.end()?;
+    Ok(())
+}
+
+/// Visitor that validates a document and discards it, erroring on duplicate object keys.
+struct NoDuplicateKeys;
+
+impl<'de> DeserializeSeed<'de> for NoDuplicateKeys {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NoDuplicateKeys {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(NoDuplicateKeys)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !seen.insert(key.clone()) {
+                return Err(de::Error::custom(format!("duplicate object key {key:?}")));
+            }
+            map.next_value_seed(NoDuplicateKeys)?;
+        }
+        Ok(())
+    }
 }
 
 pub fn reconstruct_json(raw: &[u8], out_path: &Path) -> anyhow::Result<()> {
@@ -63,6 +138,39 @@ mod tests {
     fn invalid_json_errors() {
         assert!(preprocess_json_from_bytes(b"not json {{{").is_err());
         assert!(preprocess_json_from_bytes(b"").is_err());
+    }
+
+    #[test]
+    fn duplicate_keys_error() {
+        // serde_json's `Value` keeps only the last duplicate, so minifying would
+        // silently drop data. Preprocessing must refuse so the caller stores the
+        // file verbatim (RAW group).
+        assert!(preprocess_json_from_bytes(b"{\"a\":1,\"a\":2}").is_err());
+    }
+
+    #[test]
+    fn nested_duplicate_keys_error() {
+        assert!(preprocess_json_from_bytes(b"{\"x\":[{\"k\":1,\"k\":2}]}").is_err());
+        assert!(preprocess_json_from_bytes(b"{\"x\":{\"y\":{\"k\":true,\"k\":false}}}").is_err());
+    }
+
+    #[test]
+    fn duplicate_keys_via_escapes_error() {
+        // "a" and "\u0061" are the same key once unescaped.
+        assert!(preprocess_json_from_bytes(b"{\"a\":1,\"\\u0061\":2}").is_err());
+    }
+
+    #[test]
+    fn same_key_in_different_objects_is_fine() {
+        // Repeating a key across *different* objects is not a duplicate.
+        let result = preprocess_json_from_bytes(b"{\"a\": {\"k\": 1}, \"b\": {\"k\": 2}, \"c\": [{\"k\": 3}, {\"k\": 4}]}").unwrap();
+        assert_eq!(result, b"{\"a\":{\"k\":1},\"b\":{\"k\":2},\"c\":[{\"k\":3},{\"k\":4}]}");
+    }
+
+    #[test]
+    fn keys_differing_only_in_case_are_fine() {
+        let result = preprocess_json_from_bytes(b"{\"a\": 1, \"A\": 2}").unwrap();
+        assert_eq!(result, b"{\"a\":1,\"A\":2}");
     }
 
     #[test]

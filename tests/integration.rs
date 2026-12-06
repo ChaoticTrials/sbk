@@ -1562,3 +1562,52 @@ fn test_mca_chunk_near_255_sector_limit_round_trips() {
         .expect("archive of a valid region file must be restorable");
     assert!(out_dir.join("region/r.0.0.mca").exists());
 }
+
+// ─── Regression: JSON files with duplicate object keys must survive a round trip ───
+
+/// `serde_json::Value` collapses duplicate keys to the last value, so minifying
+/// such a file used to silently change its content (`{"a":1,"a":2}` came back as
+/// `{"a":2}`). Whatever the fix does, no data may be lost: the restored bytes must
+/// still contain both values.
+#[test]
+fn test_json_duplicate_keys_survive_round_trip() {
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let out_dir = tmp.path().join("restored");
+    fs::create_dir_all(world_dir.join("datapacks")).unwrap();
+
+    let top = "{\n  \"a\": 1,\n  \"a\": 2\n}\n";
+    let nested = "{\"list\": [{\"k\": true, \"k\": false}]}";
+    // Control: a normal file next to them must still be minified.
+    let normal = "{\n  \"key\": \"value\"\n}\n";
+    fs::write(world_dir.join("datapacks/dup.json"), top).unwrap();
+    fs::write(world_dir.join("datapacks/nested.json"), nested).unwrap();
+    fs::write(world_dir.join("datapacks/normal.json"), normal).unwrap();
+
+    let opts = default_opts(&world_dir, &archive);
+    sbk::compress::compress(&world_dir, &opts).unwrap();
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+
+    let dup = fs::read_to_string(out_dir.join("datapacks/dup.json")).unwrap();
+    assert!(
+        dup.contains("\"a\": 1") || dup.contains("\"a\":1"),
+        "first duplicate value lost: {dup:?}"
+    );
+    assert!(
+        dup.contains("\"a\": 2") || dup.contains("\"a\":2"),
+        "second duplicate value lost: {dup:?}"
+    );
+
+    let nested_out = fs::read_to_string(out_dir.join("datapacks/nested.json")).unwrap();
+    assert!(
+        nested_out.contains("true") && nested_out.contains("false"),
+        "nested duplicate value lost: {nested_out:?}"
+    );
+
+    // The control file keeps being minified.
+    assert_eq!(
+        fs::read_to_string(out_dir.join("datapacks/normal.json")).unwrap(),
+        "{\"key\":\"value\"}"
+    );
+}
