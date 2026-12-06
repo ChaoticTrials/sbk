@@ -101,6 +101,50 @@ fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Largest sector count a chunk can occupy: the location table stores it in one byte.
+const MAX_CHUNK_SECTORS: usize = 255;
+const SECTOR_SIZE: usize = 4096;
+
+/// Compress a chunk's NBT the way `reconstruct_mca_bytes` stores it (zlib level 6).
+fn zlib_compress_chunk(nbt: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    enc.write_all(nbt)?;
+    Ok(enc.finish()?)
+}
+
+/// Sectors needed for a chunk with `compressed_len` bytes of payload
+/// (4-byte length + 1-byte compression type + payload).
+fn sectors_for(compressed_len: usize) -> usize {
+    (5 + compressed_len).div_ceil(SECTOR_SIZE)
+}
+
+/// Upper bound on zlib output size for `n` input bytes (the same shape as
+/// zlib's `compressBound`, so it holds for any level).
+fn zlib_worst_case(n: usize) -> usize {
+    n + (n >> 12) + (n >> 14) + (n >> 25) + 13
+}
+
+/// Fail if `nbt` would not fit in 255 sectors once recompressed with zlib-6, as
+/// `reconstruct_mca_bytes` does on restore. Without this check such a file would
+/// be archived fine but could never be extracted.
+fn ensure_recompressed_fits(x: u8, z: u8, nbt: &[u8]) -> anyhow::Result<()> {
+    // Cheap path: even the worst case fits, so skip the extra compression.
+    if sectors_for(zlib_worst_case(nbt.len())) <= MAX_CHUNK_SECTORS {
+        return Ok(());
+    }
+    let sectors = sectors_for(zlib_compress_chunk(nbt)?.len());
+    if sectors > MAX_CHUNK_SECTORS {
+        return Err(anyhow::anyhow!(
+            "chunk ({}, {}) would need {} sectors after recompression, exceeding the MCA limit of {}",
+            x,
+            z,
+            sectors,
+            MAX_CHUNK_SECTORS
+        ));
+    }
+    Ok(())
+}
+
 /// Decompress a single MCA chunk's data bytes given the compression type.
 fn decompress_chunk(data: &[u8], ctype: u8) -> anyhow::Result<Vec<u8>> {
     match ctype {
@@ -189,7 +233,9 @@ pub fn preprocess_mca_from_bytes(file_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
             }
             let data = &file_bytes[pos + 5..end];
             let nbt = decompress_chunk(data, ctype)?;
-            Ok(((slot % 32) as u8, (slot / 32) as u8, nbt))
+            let (x, z) = ((slot % 32) as u8, (slot / 32) as u8);
+            ensure_recompressed_fits(x, z, &nbt)?;
+            Ok((x, z, nbt))
         })
         .collect::<anyhow::Result<_>>()?;
 
@@ -257,9 +303,7 @@ pub fn reconstruct_mca_bytes(mcap: &[u8]) -> anyhow::Result<Vec<u8>> {
     let compressed: Vec<(u8, u8, Vec<u8>)> = raw_chunks
         .par_iter()
         .map(|(x, z, nbt)| {
-            let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
-            enc.write_all(nbt)?;
-            Ok((*x, *z, enc.finish()?))
+            Ok((*x, *z, zlib_compress_chunk(nbt)?))
         })
         .collect::<anyhow::Result<_>>()?;
 
@@ -268,9 +312,8 @@ pub fn reconstruct_mca_bytes(mcap: &[u8]) -> anyhow::Result<Vec<u8>> {
 
     for (x, z, cdata) in &compressed {
         let data_len = cdata.len();
-        let total_len = 5 + data_len;
-        let required_sectors = ((total_len + 4095) / 4096) as usize;
-        if required_sectors > 255 {
+        let required_sectors = sectors_for(data_len);
+        if required_sectors > MAX_CHUNK_SECTORS {
             return Err(anyhow::anyhow!(
                 "chunk ({}, {}) needs {} sectors, exceeding the MCA limit of 255",
                 x,
@@ -537,6 +580,34 @@ mod tests {
         }
         let mcap = make_mcap(&[(0, 0, &nbt)]);
         assert!(reconstruct_mca_bytes(&mcap).is_err());
+    }
+
+    #[test]
+    fn preprocess_rejects_chunk_that_would_exceed_255_sectors_after_recompression() {
+        // A stored (type 3) chunk of 1,044,450 incompressible bytes fits in 255
+        // sectors, but zlib-6 adds framing overhead that pushes it to 256. The
+        // preprocessor must refuse it so the caller stores the file RAW instead of
+        // producing an archive that cannot be restored.
+        let mut state = 0x9E3779B9u32;
+        let mut nbt = Vec::with_capacity(1_044_450);
+        for _ in 0..1_044_450 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            nbt.push((state >> 24) as u8);
+        }
+        let mca = make_mca_single_chunk_raw_payload(3, &nbt);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn preprocess_accepts_large_but_compressible_chunk() {
+        // 2 MiB of raw NBT that zlib shrinks far below the limit must still be accepted.
+        let nbt = vec![7u8; 2 * 1024 * 1024];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        enc.write_all(&nbt).unwrap();
+        let mca = make_mca_single_chunk_raw_payload(2, &enc.finish().unwrap());
+        assert!(preprocess_mca_from_bytes(&mca).is_ok());
     }
 
     #[test]

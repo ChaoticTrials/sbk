@@ -1500,3 +1500,65 @@ fn test_convert_zip_to_sbk() {
     let ok = sbk::verify::verify(&sbk_path, 2).unwrap();
     assert!(ok, "converted sbk archive must pass verify");
 }
+
+// ─── Regression: MCA chunk that no longer fits in 255 sectors after recompression ───
+
+/// Build an MCA file with a single chunk at slot (0,0) stored with compression
+/// type 3 (uncompressed) and the given payload.
+fn make_mca_single_uncompressed_chunk(payload: &[u8]) -> Vec<u8> {
+    let total_len = 5 + payload.len();
+    let sectors = (total_len + 4095) / 4096;
+    assert!(sectors <= 255, "test chunk must be a valid MCA chunk");
+    let mut file = vec![0u8; (2 + sectors) * 4096];
+    let entry = (2u32 << 8) | sectors as u32;
+    file[0..4].copy_from_slice(&entry.to_be_bytes());
+    let pos = 2 * 4096;
+    file[pos..pos + 4].copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+    file[pos + 4] = 3; // uncompressed
+    file[pos + 5..pos + 5 + payload.len()].copy_from_slice(payload);
+    file
+}
+
+/// A region file whose chunk fits in 255 sectors as stored, but needs 256 once
+/// it is recompressed with zlib (incompressible data + zlib framing overhead),
+/// must still be restorable. Currently `compress` and `verify` succeed but
+/// `decompress` fails with "needs 256 sectors, exceeding the MCA limit of 255".
+///
+/// The assertions are deliberately independent of how this gets fixed (store the
+/// file RAW, write an external `.mcc`, ...): the round trip must succeed and the
+/// region file must exist afterwards.
+#[test]
+fn test_mca_chunk_near_255_sector_limit_round_trips() {
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let out_dir = tmp.path().join("restored");
+    fs::create_dir_all(world_dir.join("region")).unwrap();
+
+    // 1,044,480 (= 255 * 4096) is the largest total chunk size; 5 bytes go to the
+    // chunk header. Use ~25 bytes less so the stored chunk fits, but zlib's
+    // overhead (~90 bytes for ~1 MiB of stored blocks) pushes it over.
+    let mut state = 0x9E3779B9u32;
+    let payload: Vec<u8> = (0..1_044_450)
+        .map(|_| {
+            // xorshift32: incompressible filler
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .collect();
+    fs::write(
+        world_dir.join("region/r.0.0.mca"),
+        make_mca_single_uncompressed_chunk(&payload),
+    )
+    .unwrap();
+
+    let opts = default_opts(&world_dir, &archive);
+    sbk::compress::compress(&world_dir, &opts).unwrap();
+    assert!(sbk::verify::verify(&archive, 2).unwrap());
+
+    sbk::decompress::decompress(&archive, &out_dir, 2)
+        .expect("archive of a valid region file must be restorable");
+    assert!(out_dir.join("region/r.0.0.mca").exists());
+}

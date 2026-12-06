@@ -277,9 +277,10 @@ Slot index within the 1024-entry table: `slot = chunk_z_local * 32 + chunk_x_loc
    - Type 4 (LZ4, vanilla 24w04a+/1.20.5): Java LZ4Block stream framing, decoded with a pure-Rust LZ4 decoder. The original compression type is discarded; all chunks are always re-compressed as zlib on reconstruction.
    - Type with high bit set (external `.mcc` oversized chunk): not decoded inline. The whole MCA file falls back to `RAW` storage (lossless, see §3); the sibling `.mcc` file is archived verbatim anyway.
    - Unknown type: return `Err(SbkError::UnknownChunkCompression(n))` — the file then falls back to `RAW` storage (§3)
-3. Compute local coordinates: `local_x = slot % 32`, `local_z = slot / 32`.
-4. Compute a **Hilbert curve index** for each chunk (see §5.2). Sort ascending. This groups spatially adjacent chunks together in the output byte stream.
-5. Write the **MCAP stream** (§5.3) to an in-memory `Vec<u8>`.
+3. Check that the chunk will be restorable: if recompressing its NBT with zlib level 6 would need more than 255 sectors (see §5.7), preprocessing fails and the whole MCA file falls back to `RAW` storage (§3). Otherwise, the archive would pass `verify` but could never be extracted.
+4. Compute local coordinates: `local_x = slot % 32`, `local_z = slot / 32`.
+5. Compute a **Hilbert curve index** for each chunk (see §5.2). Sort ascending. This groups spatially adjacent chunks together in the output byte stream.
+6. Write the **MCAP stream** (§5.3) to an in-memory `Vec<u8>`.
 
 Step 2 is parallelised within a single MCA file using Rayon.
 
@@ -350,7 +351,7 @@ All frames across all groups and the index block use the **same algorithm**. The
 1. Validate 4-byte magic. Read `chunk_count: u16 LE`. Reject streams with `chunk_count > 1024`.
 2. Parse all `(local_x, local_z, raw_nbt)` entries. Reject any entry with `local_x > 31` or `local_z > 31`, and reject duplicate `(local_x, local_z)` slots.
 3. **Parallel chunk re-compression** with Rayon: compress each chunk's NBT using `flate2::write::ZlibEncoder` at level 6. Set `compression_type = 2`.
-4. Lay chunks out starting at sector 2. Compute `required_sectors = ceil((5 + compressed_len) / 4096)`. Zero-pad to sector boundary. A chunk requiring more than 255 sectors after recompression is a **hard error** — the MCA location table's 1-byte sector count cannot express it, so failing loudly is required instead of writing a silently corrupt region file.
+4. Lay chunks out starting at sector 2. Compute `required_sectors = ceil((5 + compressed_len) / 4096)`. Zero-pad to sector boundary. A chunk requiring more than 255 sectors after recompression is a **hard error** — the MCA location table's 1-byte sector count cannot express it, so failing loudly is required instead of writing a silently corrupt region file. Compression rejects such files up front (§5.1 step 3), so this error only occurs for archives written by other implementations.
 5. Build location table: for each occupied `slot = local_z * 32 + local_x`, write `[sector_offset: u24 BE | sector_count: u8]`.
 6. Write zeroed timestamp table (1024 × 4 bytes). Minecraft regenerates on load.
 7. Write all sector data. Caller restores mtime after file is closed.
