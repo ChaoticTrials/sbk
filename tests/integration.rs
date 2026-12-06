@@ -1878,3 +1878,56 @@ fn test_extract_still_accepts_ordinary_nested_entry_path() {
     sbk::extract::extract(&archive, &["**".to_string()], &out_dir, 1).unwrap();
     assert!(out_dir.join("region/r.0.0.dat").exists());
 }
+
+// ─── Backslashes in Linux file names ─────────────────────────────────────────
+
+/// On Unix a backslash is an ordinary file-name character. Compress used to turn
+/// every `\` into `/`, so `a\b.txt` was archived as `a/b.txt` and came back as a
+/// file `b.txt` inside a directory `a`. Archive paths only ever use `/` as a
+/// separator (extraction rejects backslashes), so such a file cannot be stored
+/// faithfully: it must be left out with a warning, not silently renamed.
+#[cfg(unix)]
+#[test]
+fn test_backslash_in_file_name_is_not_rewritten_into_a_directory() {
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let out_dir = tmp.path().join("restored");
+    fs::create_dir_all(world_dir.join("data")).unwrap();
+    fs::write(world_dir.join("a\\b.txt"), "odd name").unwrap();
+    fs::write(world_dir.join("data/normal.txt"), "normal").unwrap();
+
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+
+    assert!(
+        !out_dir.join("a").exists(),
+        "`a\\b.txt` must not be turned into a directory `a`"
+    );
+    assert!(!out_dir.join("b.txt").exists());
+    // Everything else is unaffected, including nested paths.
+    assert_eq!(
+        fs::read_to_string(out_dir.join("data/normal.txt")).unwrap(),
+        "normal"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_directory_with_backslash_in_name_is_skipped_entirely() {
+    // A file below a directory whose own name contains a backslash has the same
+    // problem and is left out too.
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let out_dir = tmp.path().join("restored");
+    fs::create_dir_all(world_dir.join("weird\\dir")).unwrap();
+    fs::write(world_dir.join("weird\\dir/file.txt"), "x").unwrap();
+    fs::write(world_dir.join("keep.txt"), "keep").unwrap();
+
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+
+    assert!(!out_dir.join("weird").exists());
+    assert_eq!(fs::read_to_string(out_dir.join("keep.txt")).unwrap(), "keep");
+}

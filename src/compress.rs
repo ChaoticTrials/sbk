@@ -143,11 +143,30 @@ where
 
         total_scanned += 1;
         let abs_path = entry.path().to_path_buf();
+        // Join the path components with `/` instead of rewriting backslashes: on
+        // Windows the separator is already split into components, while on Unix a
+        // backslash is an ordinary character of a file name and must not become a
+        // directory separator.
         let rel = abs_path
             .strip_prefix(world_dir)
             .unwrap_or(&abs_path)
-            .to_string_lossy()
-            .replace('\\', "/");
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+
+        // Archive paths use `/` only and readers reject backslashes, so a name that
+        // still contains one (possible on Unix) cannot be stored faithfully.
+        if rel.contains('\\') {
+            if !opts.quiet {
+                eprintln!(
+                    "Warning: skipping {} (file names containing a backslash cannot be archived)",
+                    rel
+                );
+            }
+            skipped += 1;
+            continue;
+        }
 
         // Never include the output archive in itself (e.g. re-running a backup
         // whose output path lies inside the world directory).

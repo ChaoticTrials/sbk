@@ -478,7 +478,11 @@ The index contains only files that passed all compression filters. Excluded file
 Stage 1 [parallel, per file]   — enumeration, filtering, preprocessing
   walkdir produces (absolute_path, relative_path, metadata) for every file.
   walkdir errors and skipped symlinks are warned about and counted — no
-  silent gaps in the archive. If the output path lies inside world_dir,
+  silent gaps in the archive. Relative paths are built by joining path
+  components with `/` (never by rewriting backslashes, which are ordinary
+  file-name characters on Unix); a file whose relative path still contains a
+  backslash cannot be stored faithfully and is skipped with a warning, like a
+  symlink. If the output path lies inside world_dir,
   it is skipped during enumeration so the archive never tries to include
   itself.
   Rayon par_iter() over this list. For each file, each thread independently:
