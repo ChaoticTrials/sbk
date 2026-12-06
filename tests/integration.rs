@@ -1790,3 +1790,30 @@ fn test_verify_checks_raw_files_spanning_several_frames() {
         );
     }
 }
+
+// ─── MCA: chunk length field larger than the chunk's sectors ─────────────────
+
+#[test]
+fn test_mca_chunk_overrunning_its_sectors_is_stored_verbatim() {
+    // Chunk (0,0) claims more bytes than the sectors it owns, running into chunk
+    // (1,0). The file is damaged, so it must be archived verbatim (RAW) instead of
+    // being "repaired" into something different from what was on disk.
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let out_dir = tmp.path().join("restored");
+    fs::create_dir_all(world_dir.join("region")).unwrap();
+
+    let mut mca = make_mca_bytes(&[(0, 0, b"first chunk nbt"), (1, 0, b"second chunk nbt")]);
+    let overrun = (4096u32 - 4) + 100;
+    mca[2 * 4096..2 * 4096 + 4].copy_from_slice(&overrun.to_be_bytes());
+    fs::write(world_dir.join("region/r.0.0.mca"), &mca).unwrap();
+
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+
+    assert!(
+        fs::read(out_dir.join("region/r.0.0.mca")).unwrap() == mca,
+        "damaged region file must come back byte-identical"
+    );
+}

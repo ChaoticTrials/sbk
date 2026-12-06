@@ -68,7 +68,7 @@ Every file that passes the compression filters is assigned to exactly one of fou
 
 Classification is based purely on file extension. `session.lock` falls into `RAW` and is excluded by default; pass `--include-session-lock` to override.
 
-**Preprocessing fallback:** if MCA, NBT, or JSON preprocessing fails for a file — corrupt data, an unknown chunk compression type, a non-gzip `.dat`, invalid JSON, or any `.mca` smaller than 8192 bytes (too small to hold the location and timestamp tables) — the file is reassigned to the `RAW` group (group 3) and stored verbatim. Extraction restores it byte-identically. The archive format is unchanged by this fallback; the index simply records `group_id = 3` for the affected file.
+**Preprocessing fallback:** if MCA, NBT, or JSON preprocessing fails for a file — corrupt data, an unknown chunk compression type, a chunk whose length exceeds its sectors, a non-gzip `.dat`, invalid JSON, or any `.mca` smaller than 8192 bytes (too small to hold the location and timestamp tables) — the file is reassigned to the `RAW` group (group 3) and stored verbatim. Extraction restores it byte-identically. The archive format is unchanged by this fallback; the index simply records `group_id = 3` for the affected file.
 
 ---
 
@@ -270,7 +270,7 @@ Slot index within the 1024-entry table: `slot = chunk_z_local * 32 + chunk_x_loc
 **Preprocessing steps for one MCA file:**
 
 1. Parse all 1024 location table entries. Identify occupied slots (entry ≠ 0).
-2. For each occupied slot: seek to `sector_offset * 4096`, read `length` (u32 BE) and `compression_type` (u8), then decompress `length - 1` bytes:
+2. For each occupied slot: seek to `sector_offset * 4096`, read `length` (u32 BE) and `compression_type` (u8). The chunk (`4 + length` bytes) must fit in the `sector_count` sectors the location table gives it (`4 + length <= sector_count * 4096`, so a `sector_count` of 0 is also invalid); otherwise the file is damaged and preprocessing fails (the whole MCA file then falls back to `RAW`, §3). Then decompress `length - 1` bytes:
    - Type 1 (gzip): `flate2::read::MultiGzDecoder`
    - Type 2 (zlib): `flate2::read::ZlibDecoder`
    - Type 3 (none): use bytes directly

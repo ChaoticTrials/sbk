@@ -185,7 +185,7 @@ pub fn preprocess_mca_from_bytes(file_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     }
 
     // Parse 1024 location table entries (bytes 0–4095)
-    let mut occupied_slots: Vec<(usize, usize)> = Vec::new(); // (slot_index, sector_offset)
+    let mut occupied_slots: Vec<(usize, usize, usize)> = Vec::new(); // (slot_index, sector_offset, sector_count)
     for slot in 0..1024usize {
         let base = slot * 4;
         let entry = u32::from_be_bytes([
@@ -196,14 +196,15 @@ pub fn preprocess_mca_from_bytes(file_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
         ]);
         if entry != 0 {
             let sector_offset = (entry >> 8) as usize;
-            occupied_slots.push((slot, sector_offset));
+            let sector_count = (entry & 0xFF) as usize;
+            occupied_slots.push((slot, sector_offset, sector_count));
         }
     }
 
     // Parallel chunk decompression
     let chunks: Vec<(u8, u8, Vec<u8>)> = occupied_slots
         .par_iter()
-        .map(|&(slot, sector_offset)| {
+        .map(|&(slot, sector_offset, sector_count)| {
             let pos = sector_offset * 4096;
             if pos + 5 > file_bytes.len() {
                 return Err(anyhow::anyhow!(
@@ -221,6 +222,19 @@ pub fn preprocess_mca_from_bytes(file_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
                 return Err(anyhow::anyhow!(
                     "MCA chunk length is 0 at sector {}",
                     sector_offset
+                ));
+            }
+            // The chunk (4-byte length field + `len` bytes) must stay inside the
+            // sectors the location table gives it. A longer claim means the file is
+            // damaged: its data would run into the next chunk's sectors, and for
+            // uncompressed chunks that foreign data would end up in this chunk's NBT.
+            if 4 + len > sector_count * SECTOR_SIZE {
+                return Err(anyhow::anyhow!(
+                    "MCA chunk ({}, {}) length {} does not fit in its {} sector(s)",
+                    slot % 32,
+                    slot / 32,
+                    len,
+                    sector_count
                 ));
             }
             let ctype = file_bytes[pos + 4];
@@ -608,6 +622,82 @@ mod tests {
         enc.write_all(&nbt).unwrap();
         let mca = make_mca_single_chunk_raw_payload(2, &enc.finish().unwrap());
         assert!(preprocess_mca_from_bytes(&mca).is_ok());
+    }
+
+    /// Two single-sector zlib chunks at slots (0,0) and (1,0); sectors 2 and 3.
+    fn two_small_chunks() -> Vec<u8> {
+        make_synthetic_mca(&[(0, 0, b"first chunk nbt"), (1, 0, b"second chunk nbt")])
+    }
+
+    /// Overwrite the 4-byte length field of the chunk stored at `sector`.
+    fn set_chunk_length(mca: &mut [u8], sector: usize, length: u32) {
+        let pos = sector * 4096;
+        mca[pos..pos + 4].copy_from_slice(&length.to_be_bytes());
+    }
+
+    #[test]
+    fn chunk_length_reaching_into_next_sector_is_rejected() {
+        // Chunk (0,0) owns sector 2 only, but its length field claims 100 more
+        // bytes, i.e. it runs into chunk (1,0)'s sector. The data stays inside the
+        // file, so only a check against the sector count catches it.
+        let mut mca = two_small_chunks();
+        set_chunk_length(&mut mca, 2, 4096 - 4 + 100);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn uncompressed_chunk_overrunning_its_sectors_is_rejected() {
+        // For type 3 the overrun would be stored as part of this chunk's NBT,
+        // silently mixing in the neighbour's bytes. Turn chunk (0,0) into an
+        // uncompressed chunk; chunk (1,0) stays in the next sector.
+        let mut mca = two_small_chunks();
+        mca[2 * 4096 + 4] = 3; // compression type: none
+        // 4 + 4000 bytes still fit in the one sector it owns: accepted (padding
+        // is simply part of the claimed length).
+        set_chunk_length(&mut mca, 2, 4000);
+        assert!(preprocess_mca_from_bytes(&mca).is_ok());
+        // 4 + 5000 bytes spill into the neighbour's sector: rejected.
+        set_chunk_length(&mut mca, 2, 5000);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn chunk_exactly_filling_its_sector_is_accepted() {
+        // 4 (length) + 4092 (type byte + payload) = 4096: the largest valid chunk
+        // in a single sector.
+        let payload = vec![0x11u8; 4091];
+        let mca = make_mca_single_chunk_raw_payload(3, &payload);
+        let chunks = parse_mcap(&preprocess_mca_from_bytes(&mca).unwrap());
+        assert_eq!(chunks, vec![(0, 0, payload)]);
+    }
+
+    #[test]
+    fn chunk_one_byte_over_its_sector_is_rejected() {
+        // Same chunk, length field one larger than the sector can hold.
+        let payload = vec![0x11u8; 4091];
+        let mut mca = make_mca_single_chunk_raw_payload(3, &payload);
+        // Keep the file big enough that the data would still be "in bounds".
+        mca.extend_from_slice(&[0u8; 4096]);
+        set_chunk_length(&mut mca, 2, 4093);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn location_entry_with_zero_sector_count_is_rejected() {
+        // Offset set but sector count 0: the chunk owns no sectors at all.
+        let mut mca = two_small_chunks();
+        let entry = u32::from_be_bytes(mca[0..4].try_into().unwrap()) & !0xFF;
+        mca[0..4].copy_from_slice(&entry.to_be_bytes());
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn well_formed_multi_sector_chunks_are_accepted() {
+        // A chunk whose data needs several sectors, followed by a small one.
+        let big: Vec<u8> = (0..20_000u32).flat_map(|i| i.to_le_bytes()).collect();
+        let mca = make_synthetic_mca(&[(0, 0, &big), (1, 0, b"small")]);
+        let chunks = parse_mcap(&preprocess_mca_from_bytes(&mca).unwrap());
+        assert_eq!(chunks.len(), 2);
     }
 
     #[test]
