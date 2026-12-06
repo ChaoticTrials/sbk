@@ -461,6 +461,8 @@ For each IndexEntry (sorted by relative path, ascending):
   [file_checksum:    u32]    xxHash32 of original file bytes (before preprocessing)
 ```
 
+**Checking `file_checksum`:** `RAW` entries (group 3, including files that fell back to RAW) are restored byte-identically, so readers MUST compare the xxHash32 of the restored bytes with `file_checksum` and refuse to write or emit the file on a mismatch (error `File '<path>' checksum mismatch`). For MCA, NBT and JSON entries the restored bytes legitimately differ from the original (chunks are recompressed, JSON is minified, NBT is re-gzipped), so their `file_checksum` is informational only and is not compared.
+
 The index contains only files that passed all compression filters. Excluded files have no entry and cannot be extracted.
 
 ---
@@ -533,6 +535,8 @@ Stage 3 [parallel, per matched file]   — reconstruction and writing
   are evicted from memory once no unwritten file still needs them, so
   peak memory stays bounded regardless of archive size. For each entry:
     • Slice preprocessed bytes from the available frames via slice_from_frames().
+    • For RAW entries, compare xxHash32 of the bytes with the entry's file_checksum;
+      on mismatch fail without writing the file.
     • Call the appropriate reconstruct_*().
     • Create parent directories via a Mutex<HashSet<PathBuf>> cache.
     • Write output file.
@@ -646,7 +650,9 @@ CONVERT OPTIONS:
 
 NOTES:
   sbk decompress is equivalent to: sbk extract <file.sbk> "**"
-  sbk verify exits with code 0 on success, 1 on any checksum failure.
+  sbk verify exits with code 0 on success, 1 on any checksum failure. It checks the header, index
+    and all frame checksums, then decompresses the RAW group and checks each RAW file against its
+    stored file_checksum (mismatching paths are listed on stderr).
   Files excluded during compression are absent from the archive and cannot be extracted.
   session.lock is excluded by default; use --include-session-lock to override.
   sbk convert detects the input format from the file extension (.sbk, .zip, .tar.gz, .tar.xz).

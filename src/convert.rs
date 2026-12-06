@@ -11,7 +11,7 @@ use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::read_header;
-use crate::format::index::{IndexEntry, read_index, validate_entries};
+use crate::format::index::{IndexEntry, check_raw_file_checksum, read_index, validate_entries};
 use crate::preprocess::{mca::reconstruct_mca_bytes, nbt::reconstruct_nbt_bytes};
 use crate::solid::extractor::slice_from_frames;
 
@@ -313,6 +313,7 @@ pub fn convert_from_sbk(
             e.stream_raw_size,
             frame_size,
         )?;
+        check_raw_file_checksum(e, &preprocessed)?;
         let reconstructed = reconstruct_bytes(e.group_id, &preprocessed)
             .with_context(|| format!("failed to reconstruct '{}'", e.path))?;
         sink.add(e, &reconstructed)?;
@@ -337,7 +338,7 @@ pub fn convert_from_sbk(
 
 /// Read (sequentially), checksum-verify, and decompress (in parallel) one
 /// batch of frames into `cache`.
-fn load_frame_batch(
+pub(crate) fn load_frame_batch(
     f: &mut File,
     frame_dir: &crate::format::frame_dir::FrameDir,
     codec: &dyn crate::codec::Codec,

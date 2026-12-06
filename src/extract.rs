@@ -14,7 +14,7 @@ use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::read_header;
-use crate::format::index::{find_patterns, read_index, validate_entries};
+use crate::format::index::{check_raw_file_checksum, find_patterns, read_index, validate_entries};
 use crate::preprocess::{json::reconstruct_json, mca::reconstruct_mca, nbt::reconstruct_nbt};
 use crate::solid::extractor::slice_from_frames;
 
@@ -175,6 +175,9 @@ where
             entry.stream_raw_size,
             frame_size,
         )?;
+        // RAW files are restored verbatim: refuse to write one that no longer
+        // matches the checksum recorded at compress time.
+        check_raw_file_checksum(entry, &preprocessed)?;
         let out_path = output_dir.join(&entry.path);
         if let Some(parent) = out_path.parent() {
             let needs_create = {

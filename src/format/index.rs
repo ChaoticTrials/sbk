@@ -1,4 +1,5 @@
 use crate::checksum::hash;
+use crate::classify::Group;
 use crate::codec::Codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::FrameDir;
@@ -14,6 +15,19 @@ pub struct IndexEntry {
     pub stream_raw_size: u64,
     pub original_size: u64,
     pub file_checksum: u32,
+}
+
+/// Check restored bytes against the entry's stored `file_checksum`.
+///
+/// `file_checksum` is the xxHash32 of the *original* file. Only `RAW` entries are
+/// restored byte-identically, so only those can be compared; for MCA, NBT and
+/// JSON entries the restored bytes legitimately differ from the original (chunks
+/// are recompressed, JSON is minified, ...) and this is a no-op.
+pub fn check_raw_file_checksum(entry: &IndexEntry, restored: &[u8]) -> Result<(), SbkError> {
+    if entry.group_id == Group::Raw as u8 && hash(restored) != entry.file_checksum {
+        return Err(SbkError::FileChecksumMismatch(entry.path.clone()));
+    }
+    Ok(())
 }
 
 /// Serialize all index entries and write as a compressed stream.

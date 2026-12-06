@@ -157,7 +157,7 @@ When converting SBK → other formats, files are reconstructed in memory and str
 sbk verify <file.sbk>
 ```
 
-Checks xxHash32 checksums of all frames.
+Checks the xxHash32 checksums of the header, the index and all frames. It then decompresses the RAW group (files stored verbatim) and checks each of those files against its stored checksum. MCA, NBT and JSON files are restored in an equivalent but not byte-identical form, so they are covered by the frame checksums only.
 
 ## SBK format
 

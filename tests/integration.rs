@@ -1611,3 +1611,182 @@ fn test_json_duplicate_keys_survive_round_trip() {
         "{\"key\":\"value\"}"
     );
 }
+
+// ─── Per-file checksum ───────────────────────────────────────────────────────
+
+/// Rewrite the index of `archive` so the stored `file_checksum` of `rel_path` is
+/// wrong. Frame data and frame checksums stay intact, so only the per-file check
+/// can notice. The index is the last block of the file, so it is replaced in place.
+fn tamper_file_checksum(archive: &Path, rel_path: &str) {
+    use sbk::format::header::{read_header, write_header};
+    use sbk::format::index::{read_index, write_index};
+
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(archive)
+        .unwrap();
+    let mut header = read_header(&mut f).unwrap();
+    let codec = sbk::codec::from_algorithm(header.algorithm);
+
+    f.seek(SeekFrom::Start(header.index_offset)).unwrap();
+    let mut entries = read_index(
+        &mut f,
+        &*codec,
+        header.index_compressed_size,
+        header.index_checksum,
+    )
+    .unwrap();
+    let entry = entries
+        .iter_mut()
+        .find(|e| e.path == rel_path)
+        .unwrap_or_else(|| panic!("{rel_path} not in archive"));
+    entry.file_checksum ^= 0xDEAD_BEEF;
+
+    f.set_len(header.index_offset).unwrap();
+    f.seek(SeekFrom::Start(header.index_offset)).unwrap();
+    let (compressed, raw, checksum) = write_index(&entries, &*codec, 1, &mut f).unwrap();
+    header.index_compressed_size = compressed;
+    header.index_raw_size = raw;
+    header.index_checksum = checksum;
+    f.seek(SeekFrom::Start(0)).unwrap();
+    write_header(&mut f, &header).unwrap();
+}
+
+/// A world with RAW files (`icon.png`, an empty file), a file that falls back to
+/// RAW because its JSON is invalid, plus the usual MCA/NBT/JSON files.
+fn make_checksum_test_archive(tmp: &TempDir) -> std::path::PathBuf {
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    make_test_world(&world_dir);
+    fs::write(world_dir.join("broken.json"), "{ not valid json").unwrap();
+    fs::write(world_dir.join("empty.txt"), "").unwrap();
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    archive
+}
+
+#[test]
+fn test_extract_rejects_raw_file_with_wrong_checksum() {
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    let out_dir = tmp.path().join("restored");
+    tamper_file_checksum(&archive, "icon.png");
+
+    let err = sbk::decompress::decompress(&archive, &out_dir, 2)
+        .expect_err("a RAW file whose checksum does not match must fail extraction");
+    assert!(
+        err.to_string().contains("icon.png"),
+        "error should name the file: {err}"
+    );
+    assert!(
+        !out_dir.join("icon.png").exists(),
+        "a file that failed its checksum must not be written"
+    );
+}
+
+#[test]
+fn test_extract_rejects_json_fallback_raw_file_with_wrong_checksum() {
+    // Files that fall back to RAW (here: invalid JSON) are stored verbatim, so
+    // their checksum is checked like any other RAW file.
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    tamper_file_checksum(&archive, "broken.json");
+
+    let err = sbk::decompress::decompress(&archive, &tmp.path().join("restored"), 2)
+        .expect_err("fallback-RAW file with wrong checksum must fail extraction");
+    assert!(err.to_string().contains("broken.json"), "{err}");
+}
+
+#[test]
+fn test_selective_extract_ignores_other_files_bad_checksum() {
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    let out_dir = tmp.path().join("restored");
+    tamper_file_checksum(&archive, "icon.png");
+
+    sbk::extract::extract(&archive, &["level.dat".to_string()], &out_dir, 2)
+        .expect("extracting an unaffected file must still work");
+    assert!(out_dir.join("level.dat").exists());
+}
+
+#[test]
+fn test_verify_reports_raw_file_with_wrong_checksum() {
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    assert!(
+        sbk::verify::verify(&archive, 2).unwrap(),
+        "untampered archive must verify"
+    );
+
+    tamper_file_checksum(&archive, "icon.png");
+    assert!(
+        !sbk::verify::verify(&archive, 2).unwrap(),
+        "verify must report the file checksum mismatch"
+    );
+}
+
+#[test]
+fn test_convert_from_sbk_rejects_raw_file_with_wrong_checksum() {
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    tamper_file_checksum(&archive, "icon.png");
+
+    let err = sbk::convert::convert_from_sbk(
+        &archive,
+        &tmp.path().join("out.zip"),
+        sbk::convert::ConvertFormat::Zip,
+        2,
+        1,
+    )
+    .expect_err("convert must fail on a RAW file with a wrong checksum");
+    assert!(err.to_string().contains("icon.png"), "{err}");
+}
+
+#[test]
+fn test_empty_and_fallback_raw_files_pass_checksum_check() {
+    // Guards against false positives: empty files and fallback-RAW files must
+    // round-trip and verify cleanly.
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    let out_dir = tmp.path().join("restored");
+
+    assert!(sbk::verify::verify(&archive, 2).unwrap());
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+    assert_eq!(fs::read(out_dir.join("empty.txt")).unwrap(), b"");
+    assert_eq!(
+        fs::read_to_string(out_dir.join("broken.json")).unwrap(),
+        "{ not valid json"
+    );
+}
+
+#[test]
+fn test_verify_checks_raw_files_spanning_several_frames() {
+    // RAW files larger than one 16 MiB frame, so the checksum pass has to load
+    // frames in batches and slice files across frame boundaries.
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    fs::create_dir_all(&world_dir).unwrap();
+    let pattern = |seed: u8, len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(seed).wrapping_add((i >> 8) as u8))
+            .collect()
+    };
+    fs::write(world_dir.join("a.bin"), pattern(3, 20_000_000)).unwrap(); // frames 0-1
+    fs::write(world_dir.join("b.bin"), pattern(5, 5_000)).unwrap(); // inside frame 1
+    fs::write(world_dir.join("c.bin"), pattern(7, 20_000_000)).unwrap(); // frames 1-2
+    fs::write(world_dir.join("d.bin"), pattern(11, 3_000)).unwrap(); // frame 2
+
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    assert!(sbk::verify::verify(&archive, 2).unwrap());
+
+    for name in ["a.bin", "b.bin", "c.bin", "d.bin"] {
+        let copy = tmp.path().join(format!("tampered_{name}.sbk"));
+        fs::copy(&archive, &copy).unwrap();
+        tamper_file_checksum(&copy, name);
+        assert!(
+            !sbk::verify::verify(&copy, 2).unwrap(),
+            "mismatch in {name} must be reported"
+        );
+    }
+}

@@ -12,6 +12,8 @@ pub enum SbkError {
     IndexChecksumMismatch,
     #[error("Frame {0} checksum mismatch")]
     FrameChecksumMismatch(u32),
+    #[error("File '{0}' checksum mismatch")]
+    FileChecksumMismatch(String),
     #[error("Unknown MCA chunk compression type: {0}")]
     UnknownChunkCompression(u8),
     #[error("Invalid MCAP stream: {0}")]
