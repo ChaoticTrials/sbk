@@ -14,7 +14,9 @@ use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::read_header;
-use crate::format::index::{check_raw_file_checksum, find_patterns, read_index, validate_entries};
+use crate::format::index::{
+    check_raw_file_checksum, find_patterns, read_index, validate_entries, validate_entry_path,
+};
 use crate::preprocess::{json::reconstruct_json, mca::reconstruct_mca, nbt::reconstruct_nbt};
 use crate::solid::extractor::slice_from_frames;
 
@@ -85,24 +87,9 @@ where
     // Match patterns
     let matched = find_patterns(&all_entries, patterns)?;
 
-    // Validate that no archive entry path escapes the output directory (path traversal guard).
+    // Path traversal guard: no matched entry may escape the output directory.
     for entry in &matched {
-        // Reject absolute paths and paths containing `..` components.
-        let p = std::path::Path::new(&entry.path);
-        if p.is_absolute() {
-            return Err(anyhow::anyhow!(
-                "archive entry has absolute path: {}",
-                entry.path
-            ));
-        }
-        for component in p.components() {
-            if component == std::path::Component::ParentDir {
-                return Err(anyhow::anyhow!(
-                    "archive entry path contains '..': {}",
-                    entry.path
-                ));
-            }
-        }
+        validate_entry_path(&entry.path)?;
     }
     if matched.is_empty() {
         if patterns.len() == 1 && patterns[0] != "**" {

@@ -11,7 +11,9 @@ use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::read_header;
-use crate::format::index::{IndexEntry, check_raw_file_checksum, read_index, validate_entries};
+use crate::format::index::{
+    IndexEntry, check_raw_file_checksum, read_index, validate_entries, validate_entry_path,
+};
 use crate::preprocess::{mca::reconstruct_mca_bytes, nbt::reconstruct_nbt_bytes};
 use crate::solid::extractor::slice_from_frames;
 
@@ -197,23 +199,9 @@ pub fn convert_from_sbk(
     )?;
     validate_entries(&all_entries, &frame_dir, frame_size)?;
 
-    // Path traversal guard: reject absolute paths and `..` components
+    // Path traversal guard: no entry may escape the output.
     for entry in &all_entries {
-        let p = std::path::Path::new(&entry.path);
-        if p.is_absolute() {
-            return Err(anyhow::anyhow!(
-                "archive entry has absolute path: {}",
-                entry.path
-            ));
-        }
-        for component in p.components() {
-            if component == std::path::Component::ParentDir {
-                return Err(anyhow::anyhow!(
-                    "archive entry path contains '..': {}",
-                    entry.path
-                ));
-            }
-        }
+        validate_entry_path(&entry.path)?;
     }
 
     // Stage 2: stream entries into the target archive with bounded memory.

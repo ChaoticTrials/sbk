@@ -216,6 +216,55 @@ pub fn validate_entries(
     Ok(())
 }
 
+/// Reject archive entry paths that could write outside the output directory.
+///
+/// Sbk only ever writes `/`-separated, relative paths, so this is deliberately
+/// stricter than "does this path escape on the current OS": the same archive must
+/// be refused on Linux, macOS and Windows alike.
+pub fn validate_entry_path(path: &str) -> anyhow::Result<()> {
+    validate_entry_path_for(path, cfg!(windows))
+}
+
+/// `windows` enables the checks that only matter when the path is joined on Windows
+/// (`:` introduces a drive or an alternate data stream there, but is an ordinary
+/// character in Linux file names). Separate from `validate_entry_path` so both
+/// variants can be tested on any platform.
+fn validate_entry_path_for(path: &str, windows: bool) -> anyhow::Result<()> {
+    if path.is_empty() {
+        return Err(anyhow::anyhow!("archive entry has an empty path"));
+    }
+    if path.contains('\0') {
+        return Err(anyhow::anyhow!(
+            "archive entry path contains a NUL byte: {:?}",
+            path
+        ));
+    }
+    // Sbk writes `/` only. A backslash separates path components on Windows, which
+    // would allow rooted paths (`\x`, `\\server\share`) and traversal (`..\x`) there.
+    if path.contains('\\') {
+        return Err(anyhow::anyhow!(
+            "archive entry path contains a backslash: {}",
+            path
+        ));
+    }
+    if path.starts_with('/') || std::path::Path::new(path).is_absolute() {
+        return Err(anyhow::anyhow!("archive entry has absolute path: {}", path));
+    }
+    if path.split('/').any(|c| c == "..") {
+        return Err(anyhow::anyhow!(
+            "archive entry path contains '..': {}",
+            path
+        ));
+    }
+    if windows && path.contains(':') {
+        return Err(anyhow::anyhow!(
+            "archive entry path contains ':' (drive or stream): {}",
+            path
+        ));
+    }
+    Ok(())
+}
+
 /// Find an entry by exact path match.
 pub fn find_exact<'a>(entries: &'a [IndexEntry], path: &str) -> Option<&'a IndexEntry> {
     entries.iter().find(|e| e.path == path)
@@ -257,4 +306,81 @@ pub fn find_patterns<'a>(
         .iter()
         .filter(|e| pats.iter().any(|p| p.matches(&e.path)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(path: &str, windows: bool) -> bool {
+        validate_entry_path_for(path, windows).is_ok()
+    }
+
+    #[test]
+    fn ordinary_relative_paths_are_accepted() {
+        for windows in [false, true] {
+            for p in [
+                "level.dat",
+                "region/r.0.0.mca",
+                "datapacks/my pack/data/x.json",
+                "a/b/c/d.txt",
+                "file.with.dots",
+                "a..b/c", // ".." inside a name is not a traversal
+                "..hidden",
+            ] {
+                assert!(ok(p, windows), "{p:?} (windows={windows}) must be accepted");
+            }
+        }
+    }
+
+    #[test]
+    fn parent_dir_and_absolute_paths_are_rejected_everywhere() {
+        for windows in [false, true] {
+            for p in [
+                "../x",
+                "a/../../x",
+                "a/..",
+                "..",
+                "/etc/passwd",
+                "//server/share/x", // UNC spelled with forward slashes
+            ] {
+                assert!(!ok(p, windows), "{p:?} (windows={windows}) must be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn backslashes_are_rejected_everywhere() {
+        // Sbk stores `/` only. A backslash is a separator on Windows, so it would
+        // allow rooted paths and traversal there; refuse it on every platform.
+        for windows in [false, true] {
+            for p in [
+                "\\evil.txt",
+                "..\\evil.txt",
+                "sub\\..\\..\\evil.txt",
+                "\\\\server\\share\\x",
+                "a\\b",
+            ] {
+                assert!(!ok(p, windows), "{p:?} (windows={windows}) must be rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_and_nul_paths_are_rejected() {
+        for windows in [false, true] {
+            assert!(!ok("", windows));
+            assert!(!ok("a\0b", windows));
+        }
+    }
+
+    #[test]
+    fn colon_is_rejected_only_on_windows() {
+        // On Windows `C:x` is drive-relative and `f:stream` an alternate data stream.
+        // On Linux a colon is just a character in a file name.
+        for p in ["C:evil.txt", "C:/evil.txt", "dir/file.txt:stream", "a:b"] {
+            assert!(!ok(p, true), "{p:?} must be rejected on Windows");
+            assert!(ok(p, false), "{p:?} is a valid file name elsewhere");
+        }
+    }
 }

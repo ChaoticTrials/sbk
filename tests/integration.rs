@@ -802,7 +802,9 @@ fn make_crafted_archive(archive_path: &Path, entry_path: &str) {
         stream_offset: 0,
         stream_raw_size: 0,
         original_size: 0,
-        file_checksum: 0,
+        // Correct checksum of the (empty) content, so these archives only fail on
+        // what a test is actually about.
+        file_checksum: sbk::checksum::hash(&[]),
     }];
     let (index_compressed_size, index_raw_size, index_checksum) =
         write_index(&entries, &*codec, 1, &mut f).unwrap();
@@ -1816,4 +1818,63 @@ fn test_mca_chunk_overrunning_its_sectors_is_stored_verbatim() {
         fs::read(out_dir.join("region/r.0.0.mca")).unwrap() == mca,
         "damaged region file must come back byte-identical"
     );
+}
+
+// ─── Unsafe archive entry paths (Windows-style forms) ────────────────────────
+
+/// Entry paths a crafted archive could use to escape the output directory on
+/// Windows (rooted, UNC, backslash separators), or that are simply invalid. Sbk
+/// always writes `/` separators, so none of these can come from a real archive.
+const UNSAFE_ENTRY_PATHS: &[&str] = &[
+    "\\evil.txt",                // rooted, no drive
+    "..\\evil.txt",              // backslash traversal
+    "sub\\..\\..\\evil.txt",     // traversal hidden behind a backslash
+    "\\\\server\\share\\evil.txt", // UNC
+    "//server/share/evil.txt",   // UNC with forward slashes
+    "",                          // empty
+];
+
+#[test]
+fn test_extract_rejects_unsafe_entry_paths() {
+    for bad in UNSAFE_ENTRY_PATHS {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("crafted.sbk");
+        let out_dir = tmp.path().join("out");
+        make_crafted_archive(&archive, bad);
+
+        let result = sbk::extract::extract(&archive, &["**".to_string()], &out_dir, 1);
+        assert!(result.is_err(), "entry path {bad:?} must be rejected");
+        let written = fs::read_dir(&out_dir).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(written, 0, "nothing may be written for entry path {bad:?}");
+    }
+}
+
+#[test]
+fn test_convert_rejects_unsafe_entry_paths() {
+    for bad in UNSAFE_ENTRY_PATHS {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join("crafted.sbk");
+        make_crafted_archive(&archive, bad);
+
+        let result = sbk::convert::convert_from_sbk(
+            &archive,
+            &tmp.path().join("out.zip"),
+            sbk::convert::ConvertFormat::Zip,
+            1,
+            1,
+        );
+        assert!(result.is_err(), "entry path {bad:?} must be rejected");
+    }
+}
+
+#[test]
+fn test_extract_still_accepts_ordinary_nested_entry_path() {
+    // Control: a normal nested path in the same crafted archive must still extract.
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("crafted.sbk");
+    let out_dir = tmp.path().join("out");
+    make_crafted_archive(&archive, "region/r.0.0.dat");
+
+    sbk::extract::extract(&archive, &["**".to_string()], &out_dir, 1).unwrap();
+    assert!(out_dir.join("region/r.0.0.dat").exists());
 }
