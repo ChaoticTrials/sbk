@@ -32,4 +32,3 @@ desktop.ini
 /test-output/
 *.sbk
 !/tests/fixtures/*.sbk
-CLAUDE.md
