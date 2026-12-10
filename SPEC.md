@@ -673,7 +673,8 @@ NOTES:
   sbk verify exits with code 0 on success, 1 on any checksum failure. It checks the header, index
     and all frame checksums, then decompresses all groups and checks every file's stream against
     its stored checksum (file_checksum for RAW, stream_checksum for MCA/NBT/JSON; version-1
-    archives only for RAW). Mismatching paths are listed on stderr.
+    archives only for RAW). Every mismatching frame (group and frame index) and every mismatching
+    path is listed on stderr; a successful run prints a confirmation line on stdout.
   Files excluded during compression are absent from the archive and cannot be extracted.
   session.lock is excluded by default; use --include-session-lock to override.
   sbk convert detects the input format from the file extension (.sbk, .zip, .tar.gz, .tar.xz).

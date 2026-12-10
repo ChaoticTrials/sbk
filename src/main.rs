@@ -172,6 +172,7 @@ fn run() -> anyhow::Result<()> {
             if !ok {
                 process::exit(1);
             }
+            println!("Archive verified: all checksums match.");
         }
 
         Commands::Convert {

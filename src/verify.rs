@@ -17,9 +17,13 @@ use std::collections::HashMap;
 /// Guards against OOM when allocating a frame buffer from an untrusted archive.
 const MAX_FRAME_COMPRESSED_SIZE: u32 = 256 * 1024 * 1024;
 
+/// Display names of the four file groups, indexed by group id.
+const GROUP_NAMES: [&str; 4] = ["MCA", "NBT", "JSON", "RAW"];
+
 /// Verify all frame checksums, the index checksum and the per-file checksum of
 /// every file in the archive.
 /// Returns `Ok(true)` if everything passes, `Ok(false)` if any checksum fails.
+/// Every mismatching frame and file is reported on stderr as it is found.
 ///
 /// `RAW` files are compared with the checksum of the original (they are restored
 /// byte-identically); MCA, NBT and JSON files with the checksum of their
@@ -83,11 +87,21 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
                 bufs.push((entry.frame_checksum, buf));
             }
 
-            // Phase B: hash the batch in parallel
-            failed += bufs
+            // Phase B: hash the batch in parallel. Results are collected in frame
+            // order so the report is the same regardless of thread count.
+            let mismatches: Vec<bool> = bufs
                 .par_iter()
-                .filter(|(expected, buf)| hash(buf) != *expected)
-                .count();
+                .map(|(expected, buf)| hash(buf) != *expected)
+                .collect();
+            for (j, _) in mismatches.iter().enumerate().filter(|(_, bad)| **bad) {
+                eprintln!(
+                    "Frame checksum mismatch: group {} ({}), frame {}",
+                    g,
+                    GROUP_NAMES[g],
+                    chunk_idx * batch_size + j
+                );
+                failed += 1;
+            }
         }
     }
 
