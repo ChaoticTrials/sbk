@@ -8,7 +8,8 @@ use walkdir::WalkDir;
 use crate::checksum::hash;
 use crate::classify::{Group, classify};
 use crate::codec::{self, Codec};
-use crate::filter::{CompressOptions, accept, capture_now_ms};
+use crate::error::SbkError;
+use crate::filter::{CompressOptions, FilterMode, accept, capture_now_ms};
 use crate::format::frame_dir::{FrameDir, FrameEntry, write_frame_dir};
 use crate::format::header::{
     FORMAT_VERSION, HEADER_DISK_SIZE, Header, write_header, write_placeholder,
@@ -38,8 +39,48 @@ enum PreprocessOutcome {
     },
     /// Preprocessing failed; the file must be stored verbatim in the RAW group.
     Deferred,
-    /// File could not be read; it is dropped from the archive.
-    Skipped,
+    /// File could not be read; the run fails instead of publishing an
+    /// archive that silently lacks it.
+    Unreadable { reason: String },
+}
+
+/// Longest list of failed paths quoted in the error message.
+const MAX_REPORTED_FAILURES: usize = 20;
+
+/// A file that passed the filters but could not be archived.
+struct FailedFile {
+    path: String,
+    reason: String,
+}
+
+/// True when an `--exclude` pattern rejects `rel_path`. Used for entries that
+/// cannot be inspected: when the exclusion alone already rejects them they
+/// would not have been archived anyway, so being unable to read them is not a
+/// failure.
+fn excluded_by_pattern(patterns: &FilterMode, rel_path: &str) -> bool {
+    match patterns {
+        FilterMode::Exclude(list) => list.iter().any(|p| p.matches(rel_path)),
+        FilterMode::None | FilterMode::Include(_) => false,
+    }
+}
+
+fn files_not_archived_error(mut failures: Vec<FailedFile>) -> SbkError {
+    // Walk order is filesystem dependent; sort so the message is deterministic.
+    failures.sort_by(|a, b| a.path.cmp(&b.path));
+    let count = failures.len();
+    let mut details = failures
+        .iter()
+        .take(MAX_REPORTED_FAILURES)
+        .map(|f| format!("  {}: {}", f.path, f.reason))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if count > MAX_REPORTED_FAILURES {
+        details.push_str(&format!(
+            "\n  ... and {} more",
+            count - MAX_REPORTED_FAILURES
+        ));
+    }
+    SbkError::FilesNotArchived { count, details }
 }
 
 /// Deletes the in-progress `.part` file on drop unless it was renamed into
@@ -102,7 +143,14 @@ where
     // === Pass 1: enumerate + filter (metadata only, no file reads) ===
     let mut files_by_group: [Vec<FileInfo>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     let mut total_scanned = 0u64;
-    let mut skipped = 0u64;
+    // Files rejected by --exclude/--include/--max-age/--since (and the output
+    // archive itself): an intentional selection, not a problem.
+    let mut filtered_out = 0u64;
+    // Entries sbk cannot represent (symlinks, names containing a backslash).
+    let mut unsupported = 0u64;
+    // Files that passed the filters but could not be read or walked. Any entry
+    // here fails the run, because the archive would silently lack them.
+    let mut failures: Vec<FailedFile> = Vec::new();
 
     // Resolve the output's final absolute path so a pre-existing archive inside
     // world_dir is never included in itself. The file may not exist yet, so
@@ -120,14 +168,37 @@ where
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                if !opts.quiet {
-                    let path = e
-                        .path()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "<unknown>".to_string());
-                    eprintln!("Warning: cannot access {}: {}", path, e);
+                // Exclude patterns apply to world-relative paths only, built like
+                // `rel` below. The world directory itself and entries without a
+                // usable relative path are never covered by a pattern.
+                let rel = e
+                    .path()
+                    .and_then(|p| p.strip_prefix(world_dir).ok())
+                    .filter(|r| !r.as_os_str().is_empty())
+                    .map(|r| {
+                        r.components()
+                            .map(|c| c.as_os_str().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    });
+                // A directory that cannot be listed is harmless when an
+                // exclude pattern such as `dir/**` rejects everything in it.
+                // It is not a file, so it is not counted in the file totals.
+                if let Some(rel) = &rel
+                    && excluded_by_pattern(&opts.patterns, &format!("{rel}/"))
+                {
+                    continue;
                 }
-                skipped += 1;
+                let path = rel.unwrap_or_else(|| {
+                    e.path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "<unknown>".to_string())
+                });
+                let reason = e
+                    .io_error()
+                    .map(|io| io.to_string())
+                    .unwrap_or_else(|| e.to_string());
+                failures.push(FailedFile { path, reason });
                 continue;
             }
         };
@@ -138,7 +209,8 @@ where
                     entry.path().display()
                 );
             }
-            skipped += 1;
+            total_scanned += 1;
+            unsupported += 1;
             continue;
         }
         if !entry.file_type().is_file() {
@@ -168,7 +240,7 @@ where
                     rel
                 );
             }
-            skipped += 1;
+            unsupported += 1;
             continue;
         }
 
@@ -181,7 +253,7 @@ where
                 if !opts.quiet {
                     eprintln!("Warning: skipping {} (it is the output archive)", rel);
                 }
-                skipped += 1;
+                filtered_out += 1;
                 continue;
             }
         }
@@ -189,10 +261,15 @@ where
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(e) => {
-                if !opts.quiet {
-                    eprintln!("Warning: metadata failed for {}: {}", rel, e);
+                if excluded_by_pattern(&opts.patterns, &rel) {
+                    filtered_out += 1;
+                    continue;
                 }
-                skipped += 1;
+                let reason = e
+                    .io_error()
+                    .map(|io| io.to_string())
+                    .unwrap_or_else(|| e.to_string());
+                failures.push(FailedFile { path: rel, reason });
                 continue;
             }
         };
@@ -208,7 +285,7 @@ where
             &opts.patterns,
             opts.include_session_lock,
         ) {
-            skipped += 1;
+            filtered_out += 1;
             continue;
         }
 
@@ -307,10 +384,9 @@ where
                     let file_bytes = match std::fs::read(&fi.abs_path) {
                         Ok(b) => b,
                         Err(e) => {
-                            if !quiet {
-                                eprintln!("Warning: could not read {}: {}", fi.rel_path, e);
-                            }
-                            return PreprocessOutcome::Skipped;
+                            return PreprocessOutcome::Unreadable {
+                                reason: e.to_string(),
+                            };
                         }
                     };
                     let original_size = file_bytes.len() as u64;
@@ -372,7 +448,11 @@ where
                         deferred_raw.push(fi.clone());
                         continue;
                     }
-                    PreprocessOutcome::Skipped => {
+                    PreprocessOutcome::Unreadable { reason } => {
+                        failures.push(FailedFile {
+                            path: fi.rel_path.clone(),
+                            reason,
+                        });
                         bar_pre.inc(1);
                         continue;
                     }
@@ -443,6 +523,17 @@ where
         }
     }
 
+    // Fail before the frame directory and index are written: the `.part` file
+    // is removed by its guard and an existing archive at the output path stays
+    // untouched, so a backup job never replaces a complete archive with one that
+    // lacks files.
+    if !failures.is_empty() {
+        bar_pre.abandon();
+        bar_comp.abandon();
+        drop(out);
+        return Err(files_not_archived_error(failures).into());
+    }
+
     bar_pre.finish();
     bar_comp.finish();
 
@@ -464,9 +555,7 @@ where
 
     // === Seek back and write the final header ===
     out.seek(SeekFrom::Start(0))?;
-    // Use the actual number of index entries written, not the pre-filter count.
-    // Files that fail to read or preprocess are silently skipped and not added
-    // to all_index_entries, so total_included may be higher than the truth.
+    // Use the number of index entries actually written.
     let actual_file_count = all_index_entries.len() as u64;
 
     let header = Header {
@@ -493,9 +582,17 @@ where
 
     // === Print summary ===
     if !opts.quiet && !hide_bars {
+        let unsupported_note = if unsupported > 0 {
+            format!(
+                ", {} unsupported (symlinks, names with backslashes)",
+                unsupported
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "Scanned {} files → included {}  ({} skipped by filters)",
-            total_scanned, actual_file_count, skipped
+            "Scanned {} files → included {}  ({} skipped by filters{})",
+            total_scanned, actual_file_count, filtered_out, unsupported_note
         );
         if let Some(age) = opts.max_age {
             let cutoff = now_ms - age as i64;

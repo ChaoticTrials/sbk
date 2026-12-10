@@ -77,7 +77,8 @@ pub enum Commands {
         /// Include session.lock in the archive (excluded by default)
         #[arg(long)]
         include_session_lock: bool,
-        /// Suppress all output including progress bars, summary, and non-fatal warnings
+        /// Suppress progress bars, summary, and non-fatal warnings.
+        /// Errors, including files that could not be read, are still printed and set a non-zero exit status.
         #[arg(short, long)]
         quiet: bool,
         /// Compression algorithm: lzma2 (default) or zstd.

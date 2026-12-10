@@ -486,8 +486,11 @@ The index contains only files that passed all compression filters. Excluded file
 ```
 Stage 1 [parallel, per file]   — enumeration, filtering, preprocessing
   walkdir produces (absolute_path, relative_path, metadata) for every file.
-  walkdir errors and skipped symlinks are warned about and counted — no
-  silent gaps in the archive. Relative paths are built by joining path
+  Entries are counted in three separate classes, so the archive never has a
+  silent gap: files rejected by a filter (and the output archive itself) are
+  an intentional selection; symlinks and names containing a backslash are
+  unsupported and skipped with a warning; walkdir errors, metadata errors and
+  read errors on files that passed the filters are failures (see below). Relative paths are built by joining path
   components with `/` (never by rewriting backslashes, which are ordinary
   file-name characters on Unix); a file whose relative path still contains a
   backslash cannot be stored faithfully and is skipped with a warning, like a
@@ -637,6 +640,7 @@ COMPRESS OPTIONS:
                                      (--exclude and --include are mutually exclusive)
       --include-session-lock         Include session.lock (excluded by default)
   -q, --quiet                        Suppress progress bars, summary output, and non-fatal warnings
+                                     (errors, including unreadable files, are still printed)
 
 DECOMPRESS OPTIONS:
   -o, --output  <dir>                Default: <world_name>/ in current dir
@@ -699,6 +703,13 @@ After the compression run completes, print:
 ```
 Scanned 1,402 files → included 1,247  (155 skipped by filters)
 ```
+
+When symlinks or names that cannot be stored (containing a backslash) were skipped, the count is reported separately and is not folded into the filter count:
+```
+Scanned 1,402 files → included 1,245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes))
+```
+
+Files that passed the filters but could not be archived (a directory that cannot be walked, metadata that cannot be read, a file that cannot be read) are not part of this summary: they fail the run. A walk or metadata error is not a failure when an `--exclude` pattern already rejects the entry (for a directory that cannot be listed, a pattern that matches `<dir>/`, such as `dir/**`). Every other such failure is collected, the `.part` file is discarded before the frame directory is written, an existing archive at the output path is left untouched, and `sbk` exits with status 1 after printing the error (also with `--quiet`) with the number of affected files and up to 20 of their paths and reasons.
 
 If `--max-age` was used, also print the computed cutoff as an absolute timestamp:
 ```

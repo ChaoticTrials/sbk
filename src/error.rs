@@ -35,6 +35,10 @@ pub enum SbkError {
     UnsupportedAlgorithm(u8),
     #[error("Invalid --algorithm value '{0}': expected 'lzma2' or 'zstd'")]
     InvalidAlgorithm(String),
+    #[error(
+        "{count} file(s) could not be archived, so no archive was written and any existing output was left untouched:\n{details}\nMake them readable, or exclude them with --exclude (use 'dir/**' for a directory; not available together with --include), and run again."
+    )]
+    FilesNotArchived { count: usize, details: String },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
