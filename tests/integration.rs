@@ -805,15 +805,16 @@ fn make_crafted_archive(archive_path: &Path, entry_path: &str) {
         // Correct checksum of the (empty) content, so these archives only fail on
         // what a test is actually about.
         file_checksum: sbk::checksum::hash(&[]),
+        stream_checksum: Some(sbk::checksum::hash(&[])),
     }];
     let (index_compressed_size, index_raw_size, index_checksum) =
-        write_index(&entries, &*codec, 1, &mut f).unwrap();
+        write_index(&entries, 2, &*codec, 1, &mut f).unwrap();
 
     f.seek(SeekFrom::Start(0)).unwrap();
     write_header(
         &mut f,
         &Header {
-            format_version: 1,
+            format_version: 2,
             flags: 0,
             algorithm: Algorithm::Lzma2,
             file_count: 1,
@@ -909,6 +910,7 @@ fn test28_malicious_index_entry_count_rejected() {
 
     let result = sbk::format::index::read_index(
         &mut Cursor::new(compressed),
+        2,
         &*codec,
         compressed_size,
         checksum,
@@ -934,7 +936,7 @@ fn test29_malicious_index_compressed_size_rejected() {
     // 300 MiB > MAX_INDEX_COMPRESSED_SIZE (256 MiB)
     let huge: u64 = 300 * 1024 * 1024;
     let result =
-        sbk::format::index::read_index(&mut Cursor::new(Vec::<u8>::new()), &*codec, huge, 0);
+        sbk::format::index::read_index(&mut Cursor::new(Vec::<u8>::new()), 2, &*codec, huge, 0);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(
@@ -1614,12 +1616,168 @@ fn test_json_duplicate_keys_survive_round_trip() {
     );
 }
 
+// ─── MCA chunk timestamps ────────────────────────────────────────────────────
+
+/// Build an MCA file whose chunks carry the given last-saved timestamps.
+/// Each chunk: (local_x, local_z, nbt, timestamp).
+fn make_mca_with_timestamps(chunks: &[(u8, u8, &[u8], u32)]) -> Vec<u8> {
+    let mut file = vec![0u8; 8192];
+    let mut sector = 2usize;
+    for (x, z, nbt, ts) in chunks {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+        enc.write_all(nbt).unwrap();
+        let cdata = enc.finish().unwrap();
+        let sectors = (5 + cdata.len()).div_ceil(4096);
+        let slot = (*z as usize) * 32 + (*x as usize);
+
+        let entry = ((sector as u32) << 8) | sectors as u32;
+        file[slot * 4..slot * 4 + 4].copy_from_slice(&entry.to_be_bytes());
+        file[4096 + slot * 4..4096 + slot * 4 + 4].copy_from_slice(&ts.to_be_bytes());
+
+        let mut data = vec![0u8; sectors * 4096];
+        data[0..4].copy_from_slice(&((cdata.len() + 1) as u32).to_be_bytes());
+        data[4] = 2;
+        data[5..5 + cdata.len()].copy_from_slice(&cdata);
+        file.extend_from_slice(&data);
+        sector += sectors;
+    }
+    file
+}
+
+/// Decode a region file into (local_x, local_z, timestamp, nbt) for all occupied slots.
+fn read_mca_chunks(mca: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+    use std::io::Read as _;
+    let mut out = Vec::new();
+    for slot in 0..1024usize {
+        let e = u32::from_be_bytes(mca[slot * 4..slot * 4 + 4].try_into().unwrap());
+        if e == 0 {
+            continue;
+        }
+        let pos = (e >> 8) as usize * 4096;
+        let len = u32::from_be_bytes(mca[pos..pos + 4].try_into().unwrap()) as usize;
+        assert_eq!(mca[pos + 4], 2, "test regions use zlib chunks");
+        let mut nbt = Vec::new();
+        flate2::read::ZlibDecoder::new(&mca[pos + 5..pos + 4 + len])
+            .read_to_end(&mut nbt)
+            .unwrap();
+        let ts = u32::from_be_bytes(
+            mca[4096 + slot * 4..4096 + slot * 4 + 4]
+                .try_into()
+                .unwrap(),
+        );
+        out.push(((slot % 32) as u8, (slot / 32) as u8, ts, nbt));
+    }
+    out
+}
+
+#[test]
+fn test_mca_chunk_timestamps_round_trip() {
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let out_dir = tmp.path().join("restored");
+    fs::create_dir_all(world_dir.join("region")).unwrap();
+
+    let chunks: Vec<(u8, u8, &[u8], u32)> = vec![
+        (0, 0, b"chunk zero", 1_700_000_000),
+        (5, 3, b"chunk five three", 1_700_086_400),
+        (31, 31, b"chunk last", 0xFFFF_FFFF),
+        (10, 10, b"never saved", 0),
+    ];
+    fs::write(
+        world_dir.join("region/r.0.0.mca"),
+        make_mca_with_timestamps(&chunks),
+    )
+    .unwrap();
+
+    let opts = default_opts(&world_dir, &archive);
+    sbk::compress::compress(&world_dir, &opts).unwrap();
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+
+    let restored = read_mca_chunks(&fs::read(out_dir.join("region/r.0.0.mca")).unwrap());
+    assert_eq!(restored.len(), chunks.len());
+    for (x, z, nbt, ts) in &chunks {
+        let found = restored
+            .iter()
+            .find(|c| c.0 == *x && c.1 == *z)
+            .unwrap_or_else(|| panic!("chunk ({x},{z}) missing after restore"));
+        assert_eq!(found.2, *ts, "timestamp of chunk ({x},{z})");
+        assert_eq!(found.3.as_slice(), *nbt, "nbt of chunk ({x},{z})");
+    }
+}
+
+#[test]
+fn test_mca_chunk_timestamps_survive_convert_to_zip() {
+    use std::io::Read as _;
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let zip_path = tmp.path().join("world.zip");
+    fs::create_dir_all(world_dir.join("region")).unwrap();
+    fs::write(
+        world_dir.join("region/r.0.0.mca"),
+        make_mca_with_timestamps(&[(2, 4, b"zip chunk", 1_650_000_000)]),
+    )
+    .unwrap();
+
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    sbk::convert::convert_from_sbk(&archive, &zip_path, sbk::convert::ConvertFormat::Zip, 2, 1)
+        .unwrap();
+
+    let mut za = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
+    let mut buf = Vec::new();
+    za.by_name("region/r.0.0.mca")
+        .unwrap()
+        .read_to_end(&mut buf)
+        .unwrap();
+    let chunks = read_mca_chunks(&buf);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].2, 1_650_000_000);
+}
+
+/// `tests/fixtures/mcap_v1_region.sbk` is a format-version-1 archive, written by sbk
+/// before chunk timestamps were stored (its MCAP streams have no timestamp field).
+/// Such archives must keep restoring; their chunks come back with timestamp 0 since
+/// none was ever recorded.
+#[test]
+fn test_legacy_mcap_v1_archive_still_restores() {
+    let tmp = TempDir::new().unwrap();
+    let out_dir = tmp.path().join("restored");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcap_v1_region.sbk");
+
+    let mut f = fs::File::open(&fixture).unwrap();
+    assert_eq!(sbk::format::header::read_header(&mut f).unwrap().format_version, 1);
+    assert!(sbk::verify::verify(&fixture, 2).unwrap());
+    sbk::decompress::decompress(&fixture, &out_dir, 2).unwrap();
+
+    let chunks = read_mca_chunks(&fs::read(out_dir.join("region/r.0.0.mca")).unwrap());
+    assert_eq!(chunks.len(), 3);
+    let expect: [(u8, u8, Vec<u8>); 3] = [
+        (0, 0, b"chunk-0-0-".repeat(20)),
+        (5, 3, b"chunk-5-3-".repeat(30)),
+        (31, 31, b"chunk-31-31-".repeat(10)),
+    ];
+    for (x, z, nbt) in &expect {
+        let c = chunks
+            .iter()
+            .find(|c| c.0 == *x && c.1 == *z)
+            .unwrap_or_else(|| panic!("chunk ({x},{z}) missing"));
+        assert_eq!(&c.3, nbt);
+        assert_eq!(c.2, 0, "v1 archives carry no timestamps");
+    }
+}
+
 // ─── Per-file checksum ───────────────────────────────────────────────────────
 
-/// Rewrite the index of `archive` so the stored `file_checksum` of `rel_path` is
-/// wrong. Frame data and frame checksums stay intact, so only the per-file check
-/// can notice. The index is the last block of the file, so it is replaced in place.
-fn tamper_file_checksum(archive: &Path, rel_path: &str) {
+/// Rewrite the index of `archive` after applying `edit` to its entries, and
+/// optionally set a different header `format_version` (the entry layout follows it).
+/// Frame data and frame checksums stay intact, so only per-file checks can notice.
+/// The index is the last block of the file, so it is replaced in place.
+fn rewrite_index(
+    archive: &Path,
+    new_version: Option<u8>,
+    edit: impl FnOnce(&mut Vec<sbk::format::index::IndexEntry>),
+) {
     use sbk::format::header::{read_header, write_header};
     use sbk::format::index::{read_index, write_index};
 
@@ -1634,25 +1792,51 @@ fn tamper_file_checksum(archive: &Path, rel_path: &str) {
     f.seek(SeekFrom::Start(header.index_offset)).unwrap();
     let mut entries = read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
         header.index_checksum,
     )
     .unwrap();
-    let entry = entries
-        .iter_mut()
-        .find(|e| e.path == rel_path)
-        .unwrap_or_else(|| panic!("{rel_path} not in archive"));
-    entry.file_checksum ^= 0xDEAD_BEEF;
+    edit(&mut entries);
+    if let Some(v) = new_version {
+        header.format_version = v;
+    }
 
     f.set_len(header.index_offset).unwrap();
     f.seek(SeekFrom::Start(header.index_offset)).unwrap();
-    let (compressed, raw, checksum) = write_index(&entries, &*codec, 1, &mut f).unwrap();
+    let (compressed, raw, checksum) =
+        write_index(&entries, header.format_version, &*codec, 1, &mut f).unwrap();
     header.index_compressed_size = compressed;
     header.index_raw_size = raw;
     header.index_checksum = checksum;
     f.seek(SeekFrom::Start(0)).unwrap();
     write_header(&mut f, &header).unwrap();
+}
+
+/// Make the stored `file_checksum` of `rel_path` wrong.
+fn tamper_file_checksum(archive: &Path, rel_path: &str) {
+    rewrite_index(archive, None, |entries| {
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.path == rel_path)
+            .unwrap_or_else(|| panic!("{rel_path} not in archive"));
+        entry.file_checksum ^= 0xDEAD_BEEF;
+    });
+}
+
+/// Make the stored `stream_checksum` of `rel_path` wrong.
+fn tamper_stream_checksum(archive: &Path, rel_path: &str) {
+    rewrite_index(archive, None, |entries| {
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.path == rel_path)
+            .unwrap_or_else(|| panic!("{rel_path} not in archive"));
+        let sum = entry
+            .stream_checksum
+            .expect("archive stores stream checksums");
+        entry.stream_checksum = Some(sum ^ 0xDEAD_BEEF);
+    });
 }
 
 /// A world with RAW files (`icon.png`, an empty file), a file that falls back to
@@ -1791,6 +1975,248 @@ fn test_verify_checks_raw_files_spanning_several_frames() {
             "mismatch in {name} must be reported"
         );
     }
+}
+
+// ─── Per-file checksum of MCA / NBT / JSON streams ───────────────────────────
+
+/// One file of each preprocessed group in `make_test_world`.
+const PREPROCESSED_FILES: [&str; 3] = ["region/r.0.0.mca", "level.dat", "advancements/player.json"];
+
+#[test]
+fn test_new_archives_store_stream_checksums_for_every_entry() {
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    let mut f = fs::File::open(&archive).unwrap();
+    let header = sbk::format::header::read_header(&mut f).unwrap();
+    assert_eq!(header.format_version, 2);
+    let codec = sbk::codec::from_algorithm(header.algorithm);
+    f.seek(SeekFrom::Start(header.index_offset)).unwrap();
+    let entries = sbk::format::index::read_index(
+        &mut f,
+        header.format_version,
+        &*codec,
+        header.index_compressed_size,
+        header.index_checksum,
+    )
+    .unwrap();
+    assert!(!entries.is_empty());
+    for e in &entries {
+        assert!(
+            e.stream_checksum.is_some(),
+            "{} has no stream checksum",
+            e.path
+        );
+    }
+    // RAW streams are the files themselves.
+    let icon = entries.iter().find(|e| e.path == "icon.png").unwrap();
+    assert_eq!(icon.stream_checksum, Some(icon.file_checksum));
+}
+
+#[test]
+fn test_extract_rejects_preprocessed_file_with_wrong_stream_checksum() {
+    for name in PREPROCESSED_FILES {
+        let tmp = TempDir::new().unwrap();
+        let archive = make_checksum_test_archive(&tmp);
+        let out_dir = tmp.path().join("restored");
+        tamper_stream_checksum(&archive, name);
+
+        let err = sbk::decompress::decompress(&archive, &out_dir, 2).expect_err(&format!(
+            "{name}: wrong stream checksum must fail extraction"
+        ));
+        assert!(err.to_string().contains(name), "{name}: {err}");
+        assert!(
+            !out_dir.join(name).exists(),
+            "{name} failed its checksum and must not be written"
+        );
+    }
+}
+
+#[test]
+fn test_extract_ignores_original_file_checksum_of_preprocessed_files() {
+    // `file_checksum` is of the original bytes, which MCA/NBT/JSON restore
+    // differently from; it must not be compared for them.
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    for name in PREPROCESSED_FILES {
+        tamper_file_checksum(&archive, name);
+    }
+    sbk::decompress::decompress(&archive, &tmp.path().join("restored"), 2).unwrap();
+    assert!(sbk::verify::verify(&archive, 2).unwrap());
+}
+
+#[test]
+fn test_selective_extract_ignores_other_streams_bad_checksum() {
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    let out_dir = tmp.path().join("restored");
+    tamper_stream_checksum(&archive, "region/r.0.0.mca");
+    sbk::extract::extract(&archive, &["level.dat".to_string()], &out_dir, 2).unwrap();
+    assert!(out_dir.join("level.dat").exists());
+}
+
+#[test]
+fn test_verify_reports_preprocessed_file_with_wrong_stream_checksum() {
+    for name in PREPROCESSED_FILES {
+        let tmp = TempDir::new().unwrap();
+        let archive = make_checksum_test_archive(&tmp);
+        assert!(sbk::verify::verify(&archive, 2).unwrap());
+        tamper_stream_checksum(&archive, name);
+        assert!(
+            !sbk::verify::verify(&archive, 2).unwrap(),
+            "verify must report the stream checksum mismatch of {name}"
+        );
+    }
+}
+
+#[test]
+fn test_convert_from_sbk_rejects_preprocessed_file_with_wrong_stream_checksum() {
+    for name in PREPROCESSED_FILES {
+        let tmp = TempDir::new().unwrap();
+        let archive = make_checksum_test_archive(&tmp);
+        tamper_stream_checksum(&archive, name);
+        let err = sbk::convert::convert_from_sbk(
+            &archive,
+            &tmp.path().join("out.zip"),
+            sbk::convert::ConvertFormat::Zip,
+            2,
+            1,
+        )
+        .expect_err(&format!("{name}: convert must fail"));
+        assert!(err.to_string().contains(name), "{name}: {err}");
+    }
+}
+
+#[test]
+fn test_version_1_archive_without_stream_checksums_still_works() {
+    // Archives written before stream checksums existed (format_version 1) have
+    // nothing to compare for MCA/NBT/JSON, but must keep extracting and verifying,
+    // with the RAW check still active.
+    // (No MCA files: their stream layout depends on the version too, and a genuine
+    // version-1 region file is covered by `test_legacy_mcap_v1_archive_still_restores`.)
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    make_test_world(&world_dir);
+    fs::remove_dir_all(world_dir.join("region")).unwrap();
+    fs::remove_dir_all(world_dir.join("DIM-1")).unwrap();
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    rewrite_index(&archive, Some(1), |_| {});
+
+    let mut f = fs::File::open(&archive).unwrap();
+    assert_eq!(
+        sbk::format::header::read_header(&mut f)
+            .unwrap()
+            .format_version,
+        1
+    );
+
+    assert!(sbk::verify::verify(&archive, 2).unwrap());
+    let out_dir = tmp.path().join("restored");
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+    assert!(out_dir.join("level.dat").exists());
+    assert!(out_dir.join("advancements/player.json").exists());
+
+    tamper_file_checksum(&archive, "icon.png");
+    assert!(!sbk::verify::verify(&archive, 2).unwrap());
+    assert!(sbk::decompress::decompress(&archive, &tmp.path().join("again"), 2).is_err());
+}
+
+#[test]
+fn test_unknown_future_format_version_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let archive = make_checksum_test_archive(&tmp);
+    let mut bytes = fs::read(&archive).unwrap();
+    bytes[8] = 3; // format_version; the version check runs before the header checksum
+    fs::write(&archive, &bytes).unwrap();
+    let err = sbk::verify::verify(&archive, 2).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<SbkError>(),
+            Some(SbkError::UnsupportedVersion(3))
+        ),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_verify_checks_preprocessed_streams_spanning_several_frames() {
+    // Big JSON and NBT files (> one 16 MiB frame each) so the stream-checksum pass
+    // has to load frames of groups 1 and 2 in batches and slice across frames.
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    fs::create_dir_all(&world_dir).unwrap();
+    for (i, name) in ["a.json", "b.json", "c.json"].iter().enumerate() {
+        let filler: String = (0..20_000_000usize)
+            .map(|j| (b'a' + ((j * (i + 3)) % 26) as u8) as char)
+            .collect();
+        fs::write(world_dir.join(name), format!("{{ \"v\": \"{filler}\" }}")).unwrap();
+    }
+    fs::write(world_dir.join("small.json"), "{ \"x\": 1 }").unwrap();
+    // A later group (RAW) after the multi-frame JSON group: frames of the earlier
+    // group must be evicted before it and must not confuse its frame bookkeeping.
+    fs::write(world_dir.join("tail.bin"), vec![7u8; 1_000]).unwrap();
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    assert!(sbk::verify::verify(&archive, 2).unwrap());
+
+    for name in ["a.json", "b.json", "c.json", "small.json", "tail.bin"] {
+        let copy = tmp.path().join(format!("tampered_{name}.sbk"));
+        fs::copy(&archive, &copy).unwrap();
+        if name == "tail.bin" {
+            tamper_file_checksum(&copy, name); // RAW entries use file_checksum
+        } else {
+            tamper_stream_checksum(&copy, name);
+        }
+        assert!(
+            !sbk::verify::verify(&copy, 2).unwrap(),
+            "mismatch in {name} must be reported"
+        );
+    }
+}
+
+#[test]
+fn test_verify_does_not_decompress_frames_no_entry_needs() {
+    // `verify` must load only the frames its entries need. Otherwise an archive whose
+    // first entry of a group starts in a late frame would make it decompress (and
+    // hold) every frame before it. Here frame 0 of the RAW group is unreferenced and
+    // undecodable (but has a valid frame checksum), so loading it would fail.
+    use sbk::format::frame_dir::{read_frame_dir, write_frame_dir};
+    use sbk::format::header::read_header;
+
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    fs::create_dir_all(&world_dir).unwrap();
+    let pattern = |seed: u8, len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(seed).wrapping_add((i >> 8) as u8))
+            .collect()
+    };
+    fs::write(world_dir.join("a.bin"), pattern(3, 20_000_000)).unwrap(); // frames 0-1
+    fs::write(world_dir.join("b.bin"), pattern(5, 5_000)).unwrap(); // frame 1
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    // Drop a.bin from the index: b.bin is now the only RAW entry and starts in frame 1.
+    rewrite_index(&archive, None, |entries| entries.retain(|e| e.path != "a.bin"));
+    assert!(sbk::verify::verify(&archive, 2).unwrap());
+
+    // Replace frame 0 with garbage of the same size and fix its frame checksum.
+    let mut f = fs::OpenOptions::new().read(true).write(true).open(&archive).unwrap();
+    let header = read_header(&mut f).unwrap();
+    f.seek(SeekFrom::Start(header.frame_dir_offset)).unwrap();
+    let mut fd = read_frame_dir(&mut f, header.frame_size_bytes).unwrap();
+    let frame0 = &mut fd.groups[3][0];
+    let garbage = vec![0xA5u8; frame0.frame_compressed_sz as usize];
+    frame0.frame_checksum = sbk::checksum::hash(&garbage);
+    f.seek(SeekFrom::Start(frame0.frame_offset)).unwrap();
+    f.write_all(&garbage).unwrap();
+    f.seek(SeekFrom::Start(header.frame_dir_offset)).unwrap();
+    write_frame_dir(&mut f, &fd).unwrap();
+    drop(f);
+
+    assert!(
+        sbk::verify::verify(&archive, 2).unwrap(),
+        "verify must not touch the unreferenced frame 0"
+    );
 }
 
 // ─── MCA: chunk length field larger than the chunk's sectors ─────────────────

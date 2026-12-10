@@ -34,6 +34,7 @@ fn read_archive_index(archive: &Path) -> Vec<IndexEntry> {
     f.seek(SeekFrom::Start(header.index_offset)).unwrap();
     sbk::format::index::read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
         header.index_checksum,

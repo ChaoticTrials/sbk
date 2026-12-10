@@ -10,7 +10,9 @@ use crate::classify::{Group, classify};
 use crate::codec::{self, Codec};
 use crate::filter::{CompressOptions, accept, capture_now_ms};
 use crate::format::frame_dir::{FrameDir, FrameEntry, write_frame_dir};
-use crate::format::header::{HEADER_DISK_SIZE, Header, write_header, write_placeholder};
+use crate::format::header::{
+    FORMAT_VERSION, HEADER_DISK_SIZE, Header, write_header, write_placeholder,
+};
 use crate::format::index::{IndexEntry, write_index};
 use crate::preprocess::json::preprocess_json_from_bytes;
 use crate::preprocess::mca::preprocess_mca_from_bytes;
@@ -30,6 +32,8 @@ enum PreprocessOutcome {
     Ready {
         original_size: u64,
         file_checksum: u32,
+        /// xxHash32 of `preprocessed`.
+        stream_checksum: u32,
         preprocessed: Vec<u8>,
     },
     /// Preprocessing failed; the file must be stored verbatim in the RAW group.
@@ -175,10 +179,7 @@ where
                 && abs_path.canonicalize().is_ok_and(|p| &p == out_abs)
             {
                 if !opts.quiet {
-                    eprintln!(
-                        "Warning: skipping {} (it is the output archive)",
-                        rel
-                    );
+                    eprintln!("Warning: skipping {} (it is the output archive)", rel);
                 }
                 skipped += 1;
                 continue;
@@ -341,9 +342,16 @@ where
                             }
                         }
                     };
+                    // RAW streams are the file itself: reuse the hash.
+                    let stream_checksum = if group_enum == Group::Raw {
+                        file_checksum
+                    } else {
+                        hash(&preprocessed)
+                    };
                     PreprocessOutcome::Ready {
                         original_size,
                         file_checksum,
+                        stream_checksum,
                         preprocessed,
                     }
                 })
@@ -351,12 +359,13 @@ where
 
             // Drain results in order into the frame buffer.
             for (fi, outcome) in chunk.iter().zip(results) {
-                let (original_size, file_checksum, preprocessed) = match outcome {
+                let (original_size, file_checksum, stream_checksum, preprocessed) = match outcome {
                     PreprocessOutcome::Ready {
                         original_size,
                         file_checksum,
+                        stream_checksum,
                         preprocessed,
-                    } => (original_size, file_checksum, preprocessed),
+                    } => (original_size, file_checksum, stream_checksum, preprocessed),
                     PreprocessOutcome::Deferred => {
                         // Re-queued into the RAW group; progress is counted
                         // when the file is actually drained there.
@@ -408,6 +417,7 @@ where
                     stream_raw_size: file_stream_raw_size,
                     original_size,
                     file_checksum,
+                    stream_checksum: Some(stream_checksum),
                 });
                 bar_pre.inc(1);
                 files_done += 1;
@@ -444,8 +454,13 @@ where
     // === Write index ===
     all_index_entries.sort_by(|a, b| a.path.cmp(&b.path));
     let index_offset = frame_dir_offset + frame_dir_size;
-    let (index_compressed_size, index_raw_size, index_checksum) =
-        write_index(&all_index_entries, &*codec, opts.level, &mut out)?;
+    let (index_compressed_size, index_raw_size, index_checksum) = write_index(
+        &all_index_entries,
+        FORMAT_VERSION,
+        &*codec,
+        opts.level,
+        &mut out,
+    )?;
 
     // === Seek back and write the final header ===
     out.seek(SeekFrom::Start(0))?;
@@ -455,7 +470,7 @@ where
     let actual_file_count = all_index_entries.len() as u64;
 
     let header = Header {
-        format_version: 1,
+        format_version: FORMAT_VERSION,
         flags: 0,
         algorithm: opts.algorithm,
         file_count: actual_file_count,

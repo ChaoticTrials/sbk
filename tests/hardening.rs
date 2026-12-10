@@ -185,6 +185,7 @@ fn validate_entries_rejects_bad_entries() {
         stream_raw_size: size,
         original_size: size,
         file_checksum: 0,
+        stream_checksum: None,
     };
 
     // Valid entry passes
@@ -366,6 +367,7 @@ fn convert_to_sbk_preserves_zip_mtimes() {
     f.seek(SeekFrom::Start(header.index_offset)).unwrap();
     let entries = sbk::format::index::read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
         header.index_checksum,

@@ -15,7 +15,7 @@ use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::read_header;
 use crate::format::index::{
-    check_raw_file_checksum, find_patterns, read_index, validate_entries, validate_entry_path,
+    check_file_checksum, find_patterns, read_index, validate_entries, validate_entry_path,
 };
 use crate::preprocess::{json::reconstruct_json, mca::reconstruct_mca, nbt::reconstruct_nbt};
 use crate::solid::extractor::slice_from_frames;
@@ -78,6 +78,7 @@ where
     f.seek(SeekFrom::Start(header.index_offset))?;
     let all_entries = read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
         header.index_checksum,
@@ -164,7 +165,7 @@ where
         )?;
         // RAW files are restored verbatim: refuse to write one that no longer
         // matches the checksum recorded at compress time.
-        check_raw_file_checksum(entry, &preprocessed)?;
+        check_file_checksum(entry, &preprocessed)?;
         let out_path = output_dir.join(&entry.path);
         if let Some(parent) = out_path.parent() {
             let needs_create = {
@@ -180,7 +181,7 @@ where
         let group = Group::from_u8(entry.group_id)
             .ok_or_else(|| anyhow::anyhow!("unknown group_id {}", entry.group_id))?;
         match group {
-            Group::Mca => reconstruct_mca(&preprocessed, &out_path)?,
+            Group::Mca => reconstruct_mca(&preprocessed, &out_path, header.format_version)?,
             Group::Nbt => reconstruct_nbt(&preprocessed, &out_path)?,
             Group::Json => reconstruct_json(&preprocessed, &out_path)?,
             Group::Raw => std::fs::write(&out_path, &preprocessed)?,

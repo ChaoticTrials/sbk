@@ -12,7 +12,7 @@ use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::read_header;
 use crate::format::index::{
-    IndexEntry, check_raw_file_checksum, read_index, validate_entries, validate_entry_path,
+    IndexEntry, check_file_checksum, read_index, validate_entries, validate_entry_path,
 };
 use crate::preprocess::{mca::reconstruct_mca_bytes, nbt::reconstruct_nbt_bytes};
 use crate::solid::extractor::slice_from_frames;
@@ -156,9 +156,13 @@ pub fn convert_to_sbk(
 
 /// Reconstruct the original file bytes from the preprocessed stream bytes.
 /// This is the inverse of the preprocessing done at compress time.
-pub fn reconstruct_bytes(group_id: u8, preprocessed: &[u8]) -> anyhow::Result<Vec<u8>> {
+pub fn reconstruct_bytes(
+    group_id: u8,
+    preprocessed: &[u8],
+    format_version: u8,
+) -> anyhow::Result<Vec<u8>> {
     match Group::from_u8(group_id) {
-        Some(Group::Mca) => reconstruct_mca_bytes(preprocessed),
+        Some(Group::Mca) => reconstruct_mca_bytes(preprocessed, format_version),
         Some(Group::Nbt) => reconstruct_nbt_bytes(preprocessed),
         Some(Group::Json) | Some(Group::Raw) | None => Ok(preprocessed.to_vec()),
     }
@@ -193,6 +197,7 @@ pub fn convert_from_sbk(
     f.seek(SeekFrom::Start(header.index_offset))?;
     let all_entries = read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
         header.index_checksum,
@@ -301,8 +306,8 @@ pub fn convert_from_sbk(
             e.stream_raw_size,
             frame_size,
         )?;
-        check_raw_file_checksum(e, &preprocessed)?;
-        let reconstructed = reconstruct_bytes(e.group_id, &preprocessed)
+        check_file_checksum(e, &preprocessed)?;
+        let reconstructed = reconstruct_bytes(e.group_id, &preprocessed, header.format_version)
             .with_context(|| format!("failed to reconstruct '{}'", e.path))?;
         sink.add(e, &reconstructed)?;
 

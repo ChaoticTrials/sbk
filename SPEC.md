@@ -277,10 +277,11 @@ Slot index within the 1024-entry table: `slot = chunk_z_local * 32 + chunk_x_loc
    - Type 4 (LZ4, vanilla 24w04a+/1.20.5): Java LZ4Block stream framing, decoded with a pure-Rust LZ4 decoder. The original compression type is discarded; all chunks are always re-compressed as zlib on reconstruction.
    - Type with high bit set (external `.mcc` oversized chunk): not decoded inline. The whole MCA file falls back to `RAW` storage (lossless, see §3); the sibling `.mcc` file is archived verbatim anyway.
    - Unknown type: return `Err(SbkError::UnknownChunkCompression(n))` — the file then falls back to `RAW` storage (§3)
-3. Check that the chunk will be restorable: if recompressing its NBT with zlib level 6 would need more than 255 sectors (see §5.7), preprocessing fails and the whole MCA file falls back to `RAW` storage (§3). Otherwise, the archive would pass `verify` but could never be extracted.
-4. Compute local coordinates: `local_x = slot % 32`, `local_z = slot / 32`.
-5. Compute a **Hilbert curve index** for each chunk (see §5.2). Sort ascending. This groups spatially adjacent chunks together in the output byte stream.
-6. Write the **MCAP stream** (§5.3) to an in-memory `Vec<u8>`.
+3. Read the chunk's last-saved timestamp from the timestamp table (`slot * 4` bytes into the second sector, big-endian `u32`). It is stored in the MCAP stream (§5.3) and written back on reconstruction. Timestamps of slots without a chunk are not preserved (they restore as 0).
+4. Check that the chunk will be restorable: if recompressing its NBT with zlib level 6 would need more than 255 sectors (see §5.7), preprocessing fails and the whole MCA file falls back to `RAW` storage (§3). Otherwise, the archive would pass `verify` but could never be extracted.
+5. Compute local coordinates: `local_x = slot % 32`, `local_z = slot / 32`.
+6. Compute a **Hilbert curve index** for each chunk (see §5.2). Sort ascending. This groups spatially adjacent chunks together in the output byte stream.
+7. Write the **MCAP stream** (§5.3) to an in-memory `Vec<u8>`.
 
 Step 2 is parallelised within a single MCA file using Rayon.
 
@@ -313,15 +314,20 @@ pub fn xy_to_hilbert(mut x: u32, mut z: u32) -> u32 {
 
 ### 5.3 MCAP Stream Format
 
+The layout depends on the SBK header `format_version` (§6.3), not on the stream: the magic is the same for both. Preprocessing writes the `format_version` 2 layout:
+
 ```
 [magic:       4 bytes]       0x4D434150  ("MCAP")
 [chunk_count: u16 LE]        number of occupied chunks (0–1024)
 For each chunk in ascending Hilbert order:
   [local_x:   u8]            0–31
   [local_z:   u8]            0–31
+  [timestamp: u32 LE]        the chunk's last-saved time from the region's timestamp table (seconds, copied verbatim)
   [raw_len:   u32 LE]        byte length of decompressed NBT
   [nbt_data:  raw_len bytes] raw (uncompressed) NBT bytes
 ```
+
+In archives with `format_version` 1 the `timestamp` field is absent from every chunk record (those archives were written before timestamps were stored). Readers MUST accept both layouts, choosing by the archive's `format_version`; chunks read from a version-1 stream restore with timestamp 0. Writers MUST write the version-2 layout and `format_version` 2, so an older reader rejects the archive up front (`UnsupportedVersion`) instead of misreading the streams.
 
 ### 5.4 NBT Preprocessing
 
@@ -348,12 +354,12 @@ All frames across all groups and the index block use the **same algorithm**. The
 
 ### 5.7 MCAP Reconstruction (Decompression)
 
-1. Validate 4-byte magic. Read `chunk_count: u16 LE`. Reject streams with `chunk_count > 1024`.
-2. Parse all `(local_x, local_z, raw_nbt)` entries. Reject any entry with `local_x > 31` or `local_z > 31`, and reject duplicate `(local_x, local_z)` slots.
+1. Validate the 4-byte magic (`MCAP`); reject any other. Read `chunk_count: u16 LE`. Reject streams with `chunk_count > 1024`.
+2. Parse all `(local_x, local_z, timestamp, raw_nbt)` entries (the `timestamp` field exists only when the archive's `format_version` is ≥ 2; otherwise it is taken as 0). Reject any entry with `local_x > 31` or `local_z > 31`, and reject duplicate `(local_x, local_z)` slots.
 3. **Parallel chunk re-compression** with Rayon: compress each chunk's NBT using `flate2::write::ZlibEncoder` at level 6. Set `compression_type = 2`.
 4. Lay chunks out starting at sector 2. Compute `required_sectors = ceil((5 + compressed_len) / 4096)`. Zero-pad to sector boundary. A chunk requiring more than 255 sectors after recompression is a **hard error** — the MCA location table's 1-byte sector count cannot express it, so failing loudly is required instead of writing a silently corrupt region file. Compression rejects such files up front (§5.1 step 3), so this error only occurs for archives written by other implementations.
 5. Build location table: for each occupied `slot = local_z * 32 + local_x`, write `[sector_offset: u24 BE | sector_count: u8]`.
-6. Write zeroed timestamp table (1024 × 4 bytes). Minecraft regenerates on load.
+6. Write the timestamp table (1024 × 4 bytes, big-endian): each chunk's `timestamp` at its slot, 0 for slots without a chunk.
 7. Write all sector data. Caller restores mtime after file is closed.
 
 ---
@@ -388,7 +394,7 @@ The `\r\n` suffix detects accidental line-ending conversion.
 Relative  Size  Type      Field
 offset
 --------  ----  --------  -----
-0         1     u8        format_version          currently = 1
+0         1     u8        format_version          2 (written); 1 and 2 are read. 1 = index entries without stream_checksum, MCAP streams without timestamps
 1         1     u8        flags                   reserved bitmask, must be 0
 2         1     u8        compression_algorithm   0 = lzma2  1 = zstd  2–255 = reserved
 3         4     [u8; 4]   reserved                must be 0x00000000
@@ -460,9 +466,12 @@ For each IndexEntry (sorted by relative path, ascending):
   [stream_raw_size:  u64]    byte length of this file's preprocessed data
   [original_size:    u64]    original file size before any preprocessing
   [file_checksum:    u32]    xxHash32 of original file bytes (before preprocessing)
+  [stream_checksum:  u32]    xxHash32 of the stream_raw_size preprocessed bytes (format_version >= 2 only)
 ```
 
-**Checking `file_checksum`:** `RAW` entries (group 3, including files that fell back to RAW) are restored byte-identically, so readers MUST compare the xxHash32 of the restored bytes with `file_checksum` and refuse to write or emit the file on a mismatch (error `File '<path>' checksum mismatch`). For MCA, NBT and JSON entries the restored bytes legitimately differ from the original (chunks are recompressed, JSON is minified, NBT is re-gzipped), so their `file_checksum` is informational only and is not compared.
+Entries of `format_version` 1 archives end after `file_checksum`; readers MUST accept both layouts and treat `stream_checksum` as absent for version 1. Writers MUST write version 2. A reader that does not know a version rejects the archive (`UnsupportedVersion`) rather than misparsing the index. For `RAW` entries the stream is the file, so `stream_checksum == file_checksum`; readers compare RAW entries with `file_checksum` and ignore `stream_checksum`.
+
+**Checking per-file checksums:** before reconstructing an entry, readers MUST hash the entry's stream bytes (as sliced from the decompressed frames) and refuse to write or emit the file on a mismatch (error `File '<path>' checksum mismatch`). `RAW` entries (group 3, including files that fell back to RAW) are restored byte-identically, so the hash is compared with `file_checksum`. MCA, NBT and JSON entries are restored in a different, equivalent form than the original (chunks are recompressed, JSON is minified, NBT is re-gzipped), so `file_checksum` cannot be compared for them; the hash is compared with `stream_checksum` instead. Version-1 entries of those groups have no `stream_checksum` and are not checked.
 
 The index contains only files that passed all compression filters. Excluded files have no entry and cannot be extracted.
 
@@ -491,7 +500,8 @@ Stage 1 [parallel, per file]   — enumeration, filtering, preprocessing
        → false: skip immediately. Increment atomic skip counter. Done.
     c. Reads file bytes from disk.
     d. Computes file_checksum = xxHash32(original_bytes).
-    e. Runs the appropriate preprocessor.
+    e. Runs the appropriate preprocessor, then computes
+       stream_checksum = xxHash32(preprocessed_bytes).
     f. Returns (Group, IndexEntryStub, preprocessed_bytes).
 
 Stage 1a [parallel, per chunk within one MCA file]
@@ -540,8 +550,9 @@ Stage 3 [parallel, per matched file]   — reconstruction and writing
   are evicted from memory once no unwritten file still needs them, so
   peak memory stays bounded regardless of archive size. For each entry:
     • Slice preprocessed bytes from the available frames via slice_from_frames().
-    • For RAW entries, compare xxHash32 of the bytes with the entry's file_checksum;
-      on mismatch fail without writing the file.
+    • Compare xxHash32 of the bytes with the entry's checksum (file_checksum for
+      RAW, stream_checksum for MCA/NBT/JSON; none for version-1 MCA/NBT/JSON
+      entries); on mismatch fail without writing the file.
     • Call the appropriate reconstruct_*().
     • Create parent directories via a Mutex<HashSet<PathBuf>> cache.
     • Write output file.
@@ -656,8 +667,9 @@ CONVERT OPTIONS:
 NOTES:
   sbk decompress is equivalent to: sbk extract <file.sbk> "**"
   sbk verify exits with code 0 on success, 1 on any checksum failure. It checks the header, index
-    and all frame checksums, then decompresses the RAW group and checks each RAW file against its
-    stored file_checksum (mismatching paths are listed on stderr).
+    and all frame checksums, then decompresses all groups and checks every file's stream against
+    its stored checksum (file_checksum for RAW, stream_checksum for MCA/NBT/JSON; version-1
+    archives only for RAW). Mismatching paths are listed on stderr.
   Files excluded during compression are absent from the archive and cannot be extracted.
   session.lock is excluded by default; use --include-session-lock to override.
   sbk convert detects the input format from the file extension (.sbk, .zip, .tar.gz, .tar.xz).

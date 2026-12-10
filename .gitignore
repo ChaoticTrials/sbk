@@ -31,4 +31,5 @@ desktop.ini
 /test-worlds/
 /test-output/
 *.sbk
+!/tests/fixtures/*.sbk
 CLAUDE.md

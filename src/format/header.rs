@@ -5,6 +5,10 @@ use std::io::{Read, Seek, SeekFrom, Write};
 pub const MAGIC: [u8; 8] = [0x53, 0x42, 0x4B, 0x21, 0x56, 0x31, 0x0D, 0x0A]; // "SBK!V1\r\n"
 pub const HEADER_DISK_SIZE: usize = 79;
 
+/// `format_version` written by this build. Version 2 adds `stream_checksum` to every
+/// index entry; version 1 archives are still read (without that checksum).
+pub const FORMAT_VERSION: u8 = 2;
+
 /// Maximum accepted frame size (1 GiB). Frames are 16 MiB in practice; anything
 /// larger indicates corruption. Also guards against division by zero when the
 /// header declares a zero frame size.
@@ -57,7 +61,7 @@ pub struct Header {
 impl Header {
     pub fn new_placeholder(frame_size_bytes: u64, algorithm: Algorithm) -> Self {
         Header {
-            format_version: 1,
+            format_version: FORMAT_VERSION,
             flags: 0,
             algorithm,
             file_count: 0,
@@ -114,7 +118,7 @@ pub fn read_header(r: &mut (impl Read + Seek)) -> anyhow::Result<Header> {
     }
 
     let format_version = buf[8];
-    if format_version != 1 {
+    if !(1..=FORMAT_VERSION).contains(&format_version) {
         return Err(SbkError::UnsupportedVersion(format_version).into());
     }
 

@@ -3,12 +3,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::checksum::hash;
-use crate::classify::Group;
 use crate::codec;
 use crate::convert::load_frame_batch;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::read_header;
-use crate::format::index::{check_raw_file_checksum, read_index, validate_entries};
+use crate::format::index::{
+    check_file_checksum, has_checkable_checksum, read_index, validate_entries,
+};
 use crate::solid::extractor::slice_from_frames;
 use std::collections::HashMap;
 
@@ -17,14 +18,14 @@ use std::collections::HashMap;
 const MAX_FRAME_COMPRESSED_SIZE: u32 = 256 * 1024 * 1024;
 
 /// Verify all frame checksums, the index checksum and the per-file checksum of
-/// every `RAW` file in the archive.
+/// every file in the archive.
 /// Returns `Ok(true)` if everything passes, `Ok(false)` if any checksum fails.
 ///
-/// Per-file checksums are only checked for `RAW` files (including files that fell
-/// back to RAW): those are restored byte-identically. MCA, NBT and JSON files are
-/// restored in a different (equivalent) form than the original, so the stored
-/// checksum of the original cannot be compared. Checking them means decompressing
-/// the RAW group, which is why this runs after the cheaper frame checks.
+/// `RAW` files are compared with the checksum of the original (they are restored
+/// byte-identically); MCA, NBT and JSON files with the checksum of their
+/// preprocessed stream. Archives of format version 1 do not store the latter, so
+/// only their `RAW` files can be checked. Doing this means decompressing the
+/// groups, which is why it runs after the cheaper frame checks.
 ///
 /// Frames are read sequentially in batches of `threads` and hashed in
 /// parallel, so peak memory usage is bounded by one batch of compressed
@@ -46,6 +47,7 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
     f.seek(SeekFrom::Start(header.index_offset))?;
     let entries = read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
         header.index_checksum,
@@ -93,28 +95,29 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
         return Ok(false);
     }
 
-    // Per-file checksums of RAW files.
+    // Per-file checksums.
     validate_entries(&entries, &frame_dir, header.frame_size_bytes)?;
-    let mut raw_entries: Vec<_> = entries
+    let mut checkable: Vec<_> = entries
         .iter()
-        .filter(|e| e.group_id == Group::Raw as u8)
+        .filter(|e| has_checkable_checksum(e))
         .collect();
-    raw_entries.sort_by_key(|e| e.stream_offset);
-    verify_raw_files(
+    checkable.sort_by_key(|e| (e.group_id, e.stream_offset));
+    verify_file_checksums(
         &mut f,
         &frame_dir,
         &*codec,
         header.frame_size_bytes,
-        &raw_entries,
+        &checkable,
         batch_size,
     )
 }
 
-/// Decompress the RAW group once, in stream order, and compare every file with the
-/// checksum stored in the index. Frames are loaded in batches and dropped as soon
-/// as no later file needs them, so memory stays bounded by a few frames plus the
-/// largest single file.
-fn verify_raw_files(
+/// Decompress the groups once, in stream order, and compare every entry's stream
+/// with the checksum stored in the index (see `check_file_checksum`). `entries` must
+/// be sorted by `(group_id, stream_offset)`. Frames are loaded in batches and
+/// dropped as soon as no later entry needs them, so memory stays bounded by a few
+/// frames plus the largest single file.
+fn verify_file_checksums(
     f: &mut File,
     frame_dir: &crate::format::frame_dir::FrameDir,
     codec: &dyn crate::codec::Codec,
@@ -122,38 +125,38 @@ fn verify_raw_files(
     entries: &[&crate::format::index::IndexEntry],
     batch_size: usize,
 ) -> anyhow::Result<bool> {
-    let raw_group = Group::Raw as u8;
-    let frame_count = frame_dir.groups[raw_group as usize].len() as u32;
     let mut cache: HashMap<(u8, u32), Vec<u8>> = HashMap::new();
-    let mut next_frame = 0u32; // first frame of the RAW group not loaded yet
+    // Per group: first frame not loaded yet.
+    let mut next_frame = [0u32; 4];
     let mut all_ok = true;
 
     for (idx, e) in entries.iter().enumerate() {
+        let g = e.group_id;
+        let frame_count = frame_dir.groups[g as usize].len() as u32;
         if e.stream_raw_size > 0 {
+            let start_frame = (e.stream_offset / frame_size) as u32;
             let end_frame = ((e.stream_offset + e.stream_raw_size - 1) / frame_size) as u32;
-            while next_frame <= end_frame {
-                let batch_end = (next_frame + batch_size as u32).min(frame_count);
-                let keys: Vec<(u8, u32)> =
-                    (next_frame..batch_end).map(|fi| (raw_group, fi)).collect();
+            // Frames before this entry that no entry needs are never decompressed.
+            next_frame[g as usize] = next_frame[g as usize].max(start_frame);
+            while next_frame[g as usize] <= end_frame {
+                let start = next_frame[g as usize];
+                let batch_end = (start + batch_size as u32).min(frame_count);
+                let keys: Vec<(u8, u32)> = (start..batch_end).map(|fi| (g, fi)).collect();
                 load_frame_batch(f, frame_dir, codec, &keys, &mut cache)?;
-                next_frame = batch_end;
+                next_frame[g as usize] = batch_end;
             }
         }
-        let bytes = slice_from_frames(
-            &cache,
-            raw_group,
-            e.stream_offset,
-            e.stream_raw_size,
-            frame_size,
-        )?;
-        if check_raw_file_checksum(e, &bytes).is_err() {
+        let bytes = slice_from_frames(&cache, g, e.stream_offset, e.stream_raw_size, frame_size)?;
+        if check_file_checksum(e, &bytes).is_err() {
             eprintln!("File checksum mismatch: {}", e.path);
             all_ok = false;
         }
         match entries.get(idx + 1) {
             Some(next) => {
                 let keep_from = (next.stream_offset / frame_size) as u32;
-                cache.retain(|&(_, fi), _| fi >= keep_from);
+                cache.retain(|&(cg, fi), _| {
+                    cg > next.group_id || (cg == next.group_id && fi >= keep_from)
+                });
             }
             None => cache.clear(),
         }

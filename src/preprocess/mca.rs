@@ -9,8 +9,13 @@ use rayon::prelude::*;
 use crate::error::SbkError;
 use crate::hilbert::xy_to_hilbert;
 
-/// MCAP magic bytes: "MCAP"
-const MCAP_MAGIC: [u8; 4] = [0x4D, 0x43, 0x41, 0x50];
+/// MCAP magic ("MCAP").
+const MCAP_MAGIC: [u8; 4] = *b"MCAP";
+
+/// First SBK `format_version` whose MCAP streams carry a timestamp in every chunk
+/// record. Older archives have no timestamps (they restore as 0). The stream itself
+/// does not say which layout it has; the archive header does.
+pub const MCAP_TIMESTAMPS_SINCE: u8 = 2;
 
 /// Magic bytes prefixing each block in Java's `LZ4BlockOutputStream` framing.
 const LZ4_BLOCK_MAGIC: &[u8; 8] = b"LZ4Block";
@@ -104,6 +109,10 @@ fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
 /// Largest sector count a chunk can occupy: the location table stores it in one byte.
 const MAX_CHUNK_SECTORS: usize = 255;
 const SECTOR_SIZE: usize = 4096;
+
+/// The timestamp table is the second sector of a region file (right after the
+/// 4 KiB location table): 1024 big-endian u32 values, one per chunk slot.
+const TIMESTAMP_TABLE_OFFSET: usize = SECTOR_SIZE;
 
 /// Compress a chunk's NBT the way `reconstruct_mca_bytes` stores it (zlib level 6).
 fn zlib_compress_chunk(nbt: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -202,7 +211,7 @@ pub fn preprocess_mca_from_bytes(file_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     }
 
     // Parallel chunk decompression
-    let chunks: Vec<(u8, u8, Vec<u8>)> = occupied_slots
+    let chunks: Vec<(u8, u8, u32, Vec<u8>)> = occupied_slots
         .par_iter()
         .map(|&(slot, sector_offset, sector_count)| {
             let pos = sector_offset * 4096;
@@ -249,21 +258,30 @@ pub fn preprocess_mca_from_bytes(file_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
             let nbt = decompress_chunk(data, ctype)?;
             let (x, z) = ((slot % 32) as u8, (slot / 32) as u8);
             ensure_recompressed_fits(x, z, &nbt)?;
-            Ok((x, z, nbt))
+            // Timestamp table: second 4 KiB sector, one big-endian u32 per slot.
+            let ts_pos = TIMESTAMP_TABLE_OFFSET + slot * 4;
+            let timestamp = u32::from_be_bytes([
+                file_bytes[ts_pos],
+                file_bytes[ts_pos + 1],
+                file_bytes[ts_pos + 2],
+                file_bytes[ts_pos + 3],
+            ]);
+            Ok((x, z, timestamp, nbt))
         })
         .collect::<anyhow::Result<_>>()?;
 
     // Sort by Hilbert curve index
     let mut chunks = chunks;
-    chunks.sort_by_key(|(x, z, _)| xy_to_hilbert(*x as u32, *z as u32));
+    chunks.sort_by_key(|(x, z, _, _)| xy_to_hilbert(*x as u32, *z as u32));
 
-    // Serialize to MCAP format
+    // Serialize to MCAP (with timestamps, SBK format version >= 2)
     let mut out = Vec::new();
     out.extend_from_slice(&MCAP_MAGIC);
     out.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
-    for (local_x, local_z, nbt) in &chunks {
+    for (local_x, local_z, timestamp, nbt) in &chunks {
         out.push(*local_x);
         out.push(*local_z);
+        out.extend_from_slice(&timestamp.to_le_bytes());
         out.extend_from_slice(&(nbt.len() as u32).to_le_bytes());
         out.extend_from_slice(nbt);
     }
@@ -272,13 +290,18 @@ pub fn preprocess_mca_from_bytes(file_bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Reconstruct an MCA file from an MCAP byte stream, returning the raw bytes.
-pub fn reconstruct_mca_bytes(mcap: &[u8]) -> anyhow::Result<Vec<u8>> {
+/// `format_version` is the SBK header version of the archive the stream came from:
+/// it decides whether chunk records carry a timestamp (`MCAP_TIMESTAMPS_SINCE`).
+pub fn reconstruct_mca_bytes(mcap: &[u8], format_version: u8) -> anyhow::Result<Vec<u8>> {
     if mcap.len() < 6 {
         return Err(SbkError::InvalidMcap("too short").into());
     }
     if mcap[0..4] != MCAP_MAGIC {
         return Err(SbkError::InvalidMcap("bad magic").into());
     }
+    // Streams of pre-timestamp archives have no timestamp field per chunk.
+    let has_timestamps = format_version >= MCAP_TIMESTAMPS_SINCE;
+    let record_header_len = if has_timestamps { 10 } else { 6 };
 
     let chunk_count = u16::from_le_bytes([mcap[4], mcap[5]]) as usize;
     if chunk_count > 1024 {
@@ -286,10 +309,10 @@ pub fn reconstruct_mca_bytes(mcap: &[u8]) -> anyhow::Result<Vec<u8>> {
     }
 
     let mut seen_slots = [false; 1024];
-    let mut raw_chunks: Vec<(u8, u8, Vec<u8>)> = Vec::with_capacity(chunk_count);
+    let mut raw_chunks: Vec<(u8, u8, u32, Vec<u8>)> = Vec::with_capacity(chunk_count);
     let mut pos = 6;
     for _ in 0..chunk_count {
-        if pos + 6 > mcap.len() {
+        if pos + record_header_len > mcap.len() {
             return Err(SbkError::InvalidMcap("truncated chunk entry").into());
         }
         let local_x = mcap[pos];
@@ -302,31 +325,40 @@ pub fn reconstruct_mca_bytes(mcap: &[u8]) -> anyhow::Result<Vec<u8>> {
             return Err(SbkError::InvalidMcap("duplicate chunk coordinates").into());
         }
         seen_slots[slot] = true;
-        let raw_len =
-            u32::from_le_bytes([mcap[pos + 2], mcap[pos + 3], mcap[pos + 4], mcap[pos + 5]])
-                as usize;
-        pos += 6;
+        let (timestamp, len_at) = if has_timestamps {
+            (
+                u32::from_le_bytes([mcap[pos + 2], mcap[pos + 3], mcap[pos + 4], mcap[pos + 5]]),
+                pos + 6,
+            )
+        } else {
+            (0, pos + 2)
+        };
+        let raw_len = u32::from_le_bytes([
+            mcap[len_at],
+            mcap[len_at + 1],
+            mcap[len_at + 2],
+            mcap[len_at + 3],
+        ]) as usize;
+        pos += record_header_len;
         if pos + raw_len > mcap.len() {
             return Err(SbkError::InvalidMcap("truncated nbt data").into());
         }
         let nbt = mcap[pos..pos + raw_len].to_vec();
         pos += raw_len;
-        raw_chunks.push((local_x, local_z, nbt));
+        raw_chunks.push((local_x, local_z, timestamp, nbt));
     }
 
-    let compressed: Vec<(u8, u8, Vec<u8>)> = raw_chunks
+    let compressed: Vec<(u8, u8, u32, Vec<u8>)> = raw_chunks
         .par_iter()
-        .map(|(x, z, nbt)| {
-            Ok((*x, *z, zlib_compress_chunk(nbt)?))
-        })
+        .map(|(x, z, timestamp, nbt)| Ok((*x, *z, *timestamp, zlib_compress_chunk(nbt)?)))
         .collect::<anyhow::Result<_>>()?;
 
-    let mut sector_assignments: Vec<(u8, u8, u32, usize, Vec<u8>)> = Vec::new();
+    // (x, z, timestamp, first sector, sector count, compressed data)
+    let mut sector_assignments: Vec<(u8, u8, u32, u32, usize, Vec<u8>)> = Vec::new();
     let mut current_sector: u32 = 2;
 
-    for (x, z, cdata) in &compressed {
-        let data_len = cdata.len();
-        let required_sectors = sectors_for(data_len);
+    for (x, z, timestamp, cdata) in &compressed {
+        let required_sectors = sectors_for(cdata.len());
         if required_sectors > MAX_CHUNK_SECTORS {
             return Err(anyhow::anyhow!(
                 "chunk ({}, {}) needs {} sectors, exceeding the MCA limit of 255",
@@ -335,23 +367,31 @@ pub fn reconstruct_mca_bytes(mcap: &[u8]) -> anyhow::Result<Vec<u8>> {
                 required_sectors
             ));
         }
-        sector_assignments.push((*x, *z, current_sector, required_sectors, cdata.clone()));
+        sector_assignments.push((
+            *x,
+            *z,
+            *timestamp,
+            current_sector,
+            required_sectors,
+            cdata.clone(),
+        ));
         current_sector += required_sectors as u32;
     }
 
     let total_sectors = current_sector as usize;
-    let mut file_data = vec![0u8; total_sectors * 4096];
+    let mut file_data = vec![0u8; total_sectors * SECTOR_SIZE];
 
-    for (x, z, sector_offset, sector_count, _) in &sector_assignments {
+    for (x, z, timestamp, sector_offset, sector_count, _) in &sector_assignments {
         let slot = (*z as usize) * 32 + (*x as usize);
         let base = slot * 4;
-        let entry = ((*sector_offset as u32) << 8) | (*sector_count as u32);
-        let bytes = entry.to_be_bytes();
-        file_data[base..base + 4].copy_from_slice(&bytes);
+        let entry = (*sector_offset << 8) | (*sector_count as u32);
+        file_data[base..base + 4].copy_from_slice(&entry.to_be_bytes());
+        let ts_base = TIMESTAMP_TABLE_OFFSET + slot * 4;
+        file_data[ts_base..ts_base + 4].copy_from_slice(&timestamp.to_be_bytes());
     }
 
-    for (_, _, sector_offset, _, cdata) in &sector_assignments {
-        let pos = (*sector_offset as usize) * 4096;
+    for (_, _, _, sector_offset, _, cdata) in &sector_assignments {
+        let pos = (*sector_offset as usize) * SECTOR_SIZE;
         let length = (cdata.len() + 1) as u32;
         file_data[pos..pos + 4].copy_from_slice(&length.to_be_bytes());
         file_data[pos + 4] = 2;
@@ -362,8 +402,8 @@ pub fn reconstruct_mca_bytes(mcap: &[u8]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// Reconstruct an MCA file from an MCAP byte stream.
-pub fn reconstruct_mca(mcap: &[u8], out_path: &Path) -> anyhow::Result<()> {
-    let file_data = reconstruct_mca_bytes(mcap)?;
+pub fn reconstruct_mca(mcap: &[u8], out_path: &Path, format_version: u8) -> anyhow::Result<()> {
+    let file_data = reconstruct_mca_bytes(mcap, format_version)?;
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -380,55 +420,52 @@ mod tests {
     use tempfile::tempdir;
 
     fn make_synthetic_mca(chunks: &[(u8, u8, &[u8])]) -> Vec<u8> {
-        // Build a synthetic MCA file with the given chunks
-        // Each chunk: (local_x, local_z, nbt_data)
+        let with_ts: Vec<(u8, u8, &[u8], u32)> =
+            chunks.iter().map(|(x, z, d)| (*x, *z, *d, 0)).collect();
+        make_synthetic_mca_with_timestamps(&with_ts)
+    }
 
-        // First pass: zlib compress each chunk
-        let compressed: Vec<(u8, u8, Vec<u8>)> = chunks
+    /// Build a synthetic MCA file. Each chunk: (local_x, local_z, nbt_data, timestamp).
+    fn make_synthetic_mca_with_timestamps(chunks: &[(u8, u8, &[u8], u32)]) -> Vec<u8> {
+        let compressed: Vec<(u8, u8, Vec<u8>, u32)> = chunks
             .iter()
-            .map(|(x, z, nbt)| {
+            .map(|(x, z, nbt, ts)| {
                 let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
                 enc.write_all(nbt).unwrap();
-                (*x, *z, enc.finish().unwrap())
+                (*x, *z, enc.finish().unwrap(), *ts)
             })
             .collect();
 
-        // Compute sector layout starting at sector 2
-        let mut sector_data: Vec<(usize, u8, u8, Vec<u8>)> = Vec::new(); // (sector, x, z, data)
         let mut current_sector: usize = 2;
-        let mut location_entries: [(u32, u8); 1024] = [(0, 0); 1024];
-
-        for (x, z, cdata) in &compressed {
+        let mut placed: Vec<(usize, usize, Vec<u8>)> = Vec::new(); // (slot, sector, cdata)
+        let mut entries: Vec<(usize, u32, usize, u32)> = Vec::new(); // (slot, sector, count, ts)
+        for (x, z, cdata, ts) in &compressed {
             let slot = (*z as usize) * 32 + (*x as usize);
-            let total_len = 5 + cdata.len();
-            let required_sectors = (total_len + 4095) / 4096;
-            location_entries[slot] = (current_sector as u32, required_sectors as u8);
-            sector_data.push((current_sector, *x, *z, cdata.clone()));
-            current_sector += required_sectors;
+            let sectors = (5 + cdata.len()).div_ceil(4096);
+            entries.push((slot, current_sector as u32, sectors, *ts));
+            placed.push((slot, current_sector, cdata.clone()));
+            current_sector += sectors;
         }
 
-        let total_size = current_sector * 4096;
-        let mut file = vec![0u8; total_size];
-
-        // Write location table
-        for (slot, (sector_offset, sector_count)) in location_entries.iter().enumerate() {
-            if *sector_count > 0 {
-                let base = slot * 4;
-                let entry = ((*sector_offset as u32) << 8) | (*sector_count as u32);
-                file[base..base + 4].copy_from_slice(&entry.to_be_bytes());
-            }
+        let mut file = vec![0u8; current_sector * 4096];
+        for (slot, sector, count, ts) in &entries {
+            let entry = (*sector << 8) | (*count as u32);
+            file[slot * 4..slot * 4 + 4].copy_from_slice(&entry.to_be_bytes());
+            file[4096 + slot * 4..4096 + slot * 4 + 4].copy_from_slice(&ts.to_be_bytes());
         }
-
-        // Write chunk data
-        for (sector, _, _, cdata) in &sector_data {
+        for (_, sector, cdata) in &placed {
             let pos = sector * 4096;
-            let length = (cdata.len() + 1) as u32;
-            file[pos..pos + 4].copy_from_slice(&length.to_be_bytes());
+            file[pos..pos + 4].copy_from_slice(&((cdata.len() + 1) as u32).to_be_bytes());
             file[pos + 4] = 2; // zlib
             file[pos + 5..pos + 5 + cdata.len()].copy_from_slice(cdata);
         }
-
         file
+    }
+
+    /// Read the timestamp table entry for a local chunk position.
+    fn timestamp_at(mca: &[u8], x: u8, z: u8) -> u32 {
+        let off = 4096 + ((z as usize) * 32 + x as usize) * 4;
+        u32::from_be_bytes([mca[off], mca[off + 1], mca[off + 2], mca[off + 3]])
     }
 
     /// Build a synthetic MCA file with a single chunk at slot 0 using the given
@@ -464,33 +501,58 @@ mod tests {
         out
     }
 
-    /// Parse an MCAP stream into (local_x, local_z, nbt) tuples.
+    /// Parse an MCAP stream (with timestamps) into (local_x, local_z, nbt) tuples.
     fn parse_mcap(mcap: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
-        assert_eq!(&mcap[0..4], &MCAP_MAGIC);
+        parse_mcap_with_timestamps(mcap)
+            .into_iter()
+            .map(|(x, z, _, nbt)| (x, z, nbt))
+            .collect()
+    }
+
+    /// Parse an MCAP stream (with timestamps) into (local_x, local_z, timestamp, nbt) tuples.
+    fn parse_mcap_with_timestamps(mcap: &[u8]) -> Vec<(u8, u8, u32, Vec<u8>)> {
+        assert_eq!(&mcap[0..4], b"MCAP");
         let count = u16::from_le_bytes([mcap[4], mcap[5]]) as usize;
         let mut chunks = Vec::new();
         let mut pos = 6;
         for _ in 0..count {
             let x = mcap[pos];
             let z = mcap[pos + 1];
+            let ts =
+                u32::from_le_bytes([mcap[pos + 2], mcap[pos + 3], mcap[pos + 4], mcap[pos + 5]]);
             let len =
-                u32::from_le_bytes([mcap[pos + 2], mcap[pos + 3], mcap[pos + 4], mcap[pos + 5]])
+                u32::from_le_bytes([mcap[pos + 6], mcap[pos + 7], mcap[pos + 8], mcap[pos + 9]])
                     as usize;
-            pos += 6;
-            chunks.push((x, z, mcap[pos..pos + len].to_vec()));
+            pos += 10;
+            chunks.push((x, z, ts, mcap[pos..pos + len].to_vec()));
             pos += len;
         }
         chunks
     }
 
-    /// Build an MCAP stream from (local_x, local_z, nbt) tuples.
-    fn make_mcap(chunks: &[(u8, u8, &[u8])]) -> Vec<u8> {
+    /// Build a legacy (format version 1) MCAP stream without timestamps from (local_x, local_z, nbt) tuples.
+    fn make_mcap_v1(chunks: &[(u8, u8, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(&MCAP_MAGIC);
+        out.extend_from_slice(b"MCAP");
         out.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
         for (x, z, nbt) in chunks {
             out.push(*x);
             out.push(*z);
+            out.extend_from_slice(&(nbt.len() as u32).to_le_bytes());
+            out.extend_from_slice(nbt);
+        }
+        out
+    }
+
+    /// Build an MCAP stream with timestamps from (local_x, local_z, timestamp, nbt) tuples.
+    fn make_mcap_v2(chunks: &[(u8, u8, u32, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MCAP");
+        out.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        for (x, z, ts, nbt) in chunks {
+            out.push(*x);
+            out.push(*z);
+            out.extend_from_slice(&ts.to_le_bytes());
             out.extend_from_slice(&(nbt.len() as u32).to_le_bytes());
             out.extend_from_slice(nbt);
         }
@@ -557,25 +619,25 @@ mod tests {
 
     #[test]
     fn reconstruct_rejects_out_of_range_coords() {
-        let mcap = make_mcap(&[(40, 0, b"nbt")]);
-        assert!(reconstruct_mca_bytes(&mcap).is_err());
+        let mcap = make_mcap_v1(&[(40, 0, b"nbt")]);
+        assert!(reconstruct_mca_bytes(&mcap, 1).is_err());
 
-        let mcap = make_mcap(&[(0, 32, b"nbt")]);
-        assert!(reconstruct_mca_bytes(&mcap).is_err());
+        let mcap = make_mcap_v1(&[(0, 32, b"nbt")]);
+        assert!(reconstruct_mca_bytes(&mcap, 1).is_err());
     }
 
     #[test]
     fn reconstruct_rejects_duplicate_slots() {
-        let mcap = make_mcap(&[(3, 7, b"first"), (3, 7, b"second")]);
-        assert!(reconstruct_mca_bytes(&mcap).is_err());
+        let mcap = make_mcap_v1(&[(3, 7, b"first"), (3, 7, b"second")]);
+        assert!(reconstruct_mca_bytes(&mcap, 1).is_err());
     }
 
     #[test]
     fn reconstruct_rejects_excessive_chunk_count() {
         let mut out = Vec::new();
-        out.extend_from_slice(&MCAP_MAGIC);
+        out.extend_from_slice(b"MCAP");
         out.extend_from_slice(&1025u16.to_le_bytes());
-        assert!(reconstruct_mca_bytes(&out).is_err());
+        assert!(reconstruct_mca_bytes(&out, 2).is_err());
     }
 
     #[test]
@@ -592,8 +654,8 @@ mod tests {
             state ^= state << 5;
             nbt.extend_from_slice(&state.to_le_bytes());
         }
-        let mcap = make_mcap(&[(0, 0, &nbt)]);
-        assert!(reconstruct_mca_bytes(&mcap).is_err());
+        let mcap = make_mcap_v1(&[(0, 0, &nbt)]);
+        assert!(reconstruct_mca_bytes(&mcap, 1).is_err());
     }
 
     #[test]
@@ -622,6 +684,76 @@ mod tests {
         enc.write_all(&nbt).unwrap();
         let mca = make_mca_single_chunk_raw_payload(2, &enc.finish().unwrap());
         assert!(preprocess_mca_from_bytes(&mca).is_ok());
+    }
+
+    #[test]
+    fn preprocess_writes_v2_stream_with_timestamps() {
+        let mca = make_synthetic_mca_with_timestamps(&[
+            (0, 0, b"aaa", 1_700_000_000),
+            (3, 2, b"bbb", 1_700_000_123),
+        ]);
+        let chunks = parse_mcap_with_timestamps(&preprocess_mca_from_bytes(&mca).unwrap());
+        let ts_of = |x, z| chunks.iter().find(|c| c.0 == x && c.1 == z).unwrap().2;
+        assert_eq!(ts_of(0, 0), 1_700_000_000);
+        assert_eq!(ts_of(3, 2), 1_700_000_123);
+    }
+
+    #[test]
+    fn timestamps_round_trip() {
+        let mca = make_synthetic_mca_with_timestamps(&[
+            (0, 0, b"first", 1_700_000_000),
+            (31, 31, b"last", 0xFFFF_FFFF), // largest value must survive (no signed casts)
+            (7, 9, b"zero", 0),
+            (1, 0, b"other", 42),
+        ]);
+        let restored =
+            reconstruct_mca_bytes(&preprocess_mca_from_bytes(&mca).unwrap(), 2).unwrap();
+        assert_eq!(timestamp_at(&restored, 0, 0), 1_700_000_000);
+        assert_eq!(timestamp_at(&restored, 31, 31), 0xFFFF_FFFF);
+        assert_eq!(timestamp_at(&restored, 7, 9), 0);
+        assert_eq!(timestamp_at(&restored, 1, 0), 42);
+        // Slots without a chunk stay zero.
+        assert_eq!(timestamp_at(&restored, 2, 2), 0);
+        // The whole timestamp table is exactly 4 KiB of the restored file.
+        assert!(restored.len() >= 8192);
+    }
+
+    #[test]
+    fn reconstruct_writes_timestamps_from_v2_stream() {
+        let mcap = make_mcap_v2(&[(4, 5, 0xDEAD_BEEF, b"nbt"), (6, 7, 1, b"nbt2")]);
+        let restored = reconstruct_mca_bytes(&mcap, 2).unwrap();
+        assert_eq!(timestamp_at(&restored, 4, 5), 0xDEAD_BEEF);
+        assert_eq!(timestamp_at(&restored, 6, 7), 1);
+    }
+
+    #[test]
+    fn reconstruct_reads_legacy_v1_stream_with_zero_timestamps() {
+        // Streams of format-version-1 archives have no per-chunk timestamp field.
+        // They must keep restoring.
+        let mcap = make_mcap_v1(&[(0, 0, b"old chunk"), (2, 1, b"other old chunk")]);
+        let restored = reconstruct_mca_bytes(&mcap, 1).unwrap();
+        assert_eq!(timestamp_at(&restored, 0, 0), 0);
+        assert_eq!(timestamp_at(&restored, 2, 1), 0);
+        let again = parse_mcap(&preprocess_mca_from_bytes(&restored).unwrap());
+        assert_eq!(again.len(), 2);
+        assert!(again.contains(&(0, 0, b"old chunk".to_vec())));
+        assert!(again.contains(&(2, 1, b"other old chunk".to_vec())));
+    }
+
+    #[test]
+    fn reconstruct_rejects_truncated_v2_timestamp() {
+        let mut mcap = Vec::new();
+        mcap.extend_from_slice(b"MCAP");
+        mcap.extend_from_slice(&1u16.to_le_bytes());
+        mcap.extend_from_slice(&[0, 0, 1, 2]); // x, z, then only 2 of 4 timestamp bytes
+        assert!(reconstruct_mca_bytes(&mcap, 2).is_err());
+    }
+
+    #[test]
+    fn reconstruct_rejects_unknown_magic() {
+        let mut mcap = make_mcap_v2(&[(0, 0, 1, b"nbt")]);
+        mcap[3] = b'9'; // "MCA9"
+        assert!(reconstruct_mca_bytes(&mcap, 2).is_err());
     }
 
     /// Two single-sector zlib chunks at slots (0,0) and (1,0); sectors 2 and 3.
@@ -723,7 +855,7 @@ mod tests {
         std::fs::write(&in_path, &mca_bytes).unwrap();
 
         let mcap = preprocess_mca(&in_path).unwrap();
-        reconstruct_mca(&mcap, &out_path).unwrap();
+        reconstruct_mca(&mcap, &out_path, 2).unwrap();
 
         // Verify: re-preprocess the output and check we get the same data
         let mcap2 = preprocess_mca(&out_path).unwrap();

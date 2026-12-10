@@ -20,6 +20,7 @@ pub fn info(archive: &Path, list: bool) -> anyhow::Result<()> {
     f.seek(SeekFrom::Start(header.index_offset))?;
     let entries = read_index(
         &mut f,
+        header.format_version,
         &*codec,
         header.index_compressed_size,
         header.index_checksum,
