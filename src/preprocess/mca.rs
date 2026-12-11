@@ -44,13 +44,15 @@ const LZ4_BLOCK_CHECKSUM_MASK: u32 = 0x0FFF_FFFF;
 /// 0x10 raw, 0x20 LZ4-block-compressed; low nibble = compression level, which caps
 /// decompressed_len at `1 << (10 + level)`), compressed_len u32 LE, decompressed_len u32
 /// LE, checksum u32 LE, then compressed_len payload bytes. A block with both lengths 0 is
-/// the end marker; clean EOF after a complete block also terminates the stream.
+/// the end marker (valid method nibble, checksum 0); clean EOF after a complete block
+/// also terminates the stream.
 ///
 /// Like lz4-java's `LZ4BlockInputStream` (which Minecraft uses to read these chunks), a
-/// block must not have only one of its lengths zero, must declare no more bytes than its
-/// level allows, and must decode to exactly decompressed_len bytes whose masked XXH32
-/// matches the stored checksum. A block that fails any of these checks is corrupt;
-/// decoding it anyway would turn data Minecraft rejects into a valid chunk on restore.
+/// block must use a known method nibble, must not have only one of its lengths zero,
+/// must declare no more bytes than its level allows, and must decode to exactly
+/// decompressed_len bytes whose masked XXH32 matches the stored checksum. A block that
+/// fails any of these checks is corrupt; decoding it anyway would turn data Minecraft
+/// rejects into a valid chunk on restore.
 fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -86,8 +88,25 @@ fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         let block_offset = pos;
         pos += LZ4_BLOCK_HEADER_LEN;
 
+        // LZ4BlockInputStream.refill() validates the method nibble of every block,
+        // including the end marker, before it recognizes an empty block.
+        if !matches!(token & 0xF0, 0x10 | 0x20) {
+            return Err(anyhow::anyhow!(
+                "unknown LZ4Block compression method 0x{:02x} at offset {}",
+                token & 0xF0,
+                block_offset
+            ));
+        }
         if compressed_len == 0 && decompressed_len == 0 {
-            break; // end marker
+            // The end marker carries no data, so its checksum field must be zero.
+            if checksum != 0 {
+                return Err(anyhow::anyhow!(
+                    "LZ4Block end marker at offset {} has nonzero checksum 0x{:08x}",
+                    block_offset,
+                    checksum
+                ));
+            }
+            break;
         }
         // LZ4BlockInputStream.refill() rejects a block that declares a length without a
         // payload, a payload without a length, or more bytes than its level allows.
@@ -844,6 +863,55 @@ mod tests {
             let mca = make_mca_single_chunk_raw_payload(4, &stream);
             assert!(
                 preprocess_mca_from_bytes(&mca).is_err(),
+                "token 0x{token:02x}"
+            );
+        }
+    }
+
+    /// A valid LZ4 block followed by the given end-marker block.
+    fn lz4_stream_with_end_marker(end_marker: &[u8]) -> Vec<u8> {
+        let nbt = b"lz4 end marker validation payload, lz4 end marker validation payload";
+        let compressed = lz4_flex::block::compress(nbt);
+        let mut stream = make_lz4_block(0x20, &compressed, nbt);
+        stream.extend_from_slice(end_marker);
+        stream
+    }
+
+    #[test]
+    fn lz4_end_marker_with_unknown_method_is_rejected() {
+        // lz4-java checks the method nibble before it recognizes the end marker.
+        for token in [0x00u8, 0x30, 0x40, 0xF0] {
+            let stream = lz4_stream_with_end_marker(&make_lz4_block_with_header(token, &[], 0, 0));
+            let mca = make_mca_single_chunk_raw_payload(4, &stream);
+            assert!(
+                preprocess_mca_from_bytes(&mca).is_err(),
+                "token 0x{token:02x}"
+            );
+        }
+    }
+
+    #[test]
+    fn lz4_end_marker_with_nonzero_checksum_is_rejected() {
+        // lz4-java throws "Stream is corrupted" for an empty block whose checksum is not 0.
+        for checksum in [1u32, 0x0FFF_FFFF, 0x8000_0000] {
+            let stream =
+                lz4_stream_with_end_marker(&make_lz4_block_with_header(0x10, &[], 0, checksum));
+            let mca = make_mca_single_chunk_raw_payload(4, &stream);
+            assert!(
+                preprocess_mca_from_bytes(&mca).is_err(),
+                "checksum 0x{checksum:08x}"
+            );
+        }
+    }
+
+    #[test]
+    fn lz4_end_marker_with_either_known_method_is_accepted() {
+        // lz4-java accepts both known method nibbles and any level on the end marker.
+        for token in [0x10u8, 0x20, 0x26, 0x2F] {
+            let stream = lz4_stream_with_end_marker(&make_lz4_block_with_header(token, &[], 0, 0));
+            let mca = make_mca_single_chunk_raw_payload(4, &stream);
+            assert!(
+                preprocess_mca_from_bytes(&mca).is_ok(),
                 "token 0x{token:02x}"
             );
         }

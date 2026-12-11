@@ -2417,6 +2417,36 @@ fn test_mca_lz4_chunk_larger_than_its_token_level_allows_is_stored_verbatim() {
     );
 }
 
+#[test]
+fn test_mca_lz4_chunk_with_malformed_end_marker_is_stored_verbatim() {
+    // lz4-java rejects an end marker whose method nibble is unknown or whose checksum
+    // field is nonzero, so the region file must be archived verbatim.
+    let compressed = lz4_flex::block::compress(LZ4_TEST_NBT);
+    let intact = make_lz4_java_stream(
+        &compressed,
+        LZ4_TEST_NBT.len() as u32,
+        lz4_java_checksum(LZ4_TEST_NBT),
+    );
+    let end_marker_start = intact.len() - 21;
+    assert_eq!(
+        read_mca_chunks(&round_trip_region(&make_mca_single_chunk(4, &intact)))[0].3,
+        LZ4_TEST_NBT,
+        "the standard end marker is still preprocessed"
+    );
+
+    let mut bad_method = intact.clone();
+    bad_method[end_marker_start + 8] = 0x30;
+    let mut bad_checksum = intact.clone();
+    bad_checksum[end_marker_start + 17] = 1;
+    for (name, stream) in [("method", bad_method), ("checksum", bad_checksum)] {
+        let mca = make_mca_single_chunk(4, &stream);
+        assert!(
+            round_trip_region(&mca) == mca,
+            "region file with a bad end marker {name} must come back byte-identical"
+        );
+    }
+}
+
 // ─── Unsafe archive entry paths (Windows-style forms) ────────────────────────
 
 /// Entry paths a crafted archive could use to escape the output directory on
