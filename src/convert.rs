@@ -484,6 +484,18 @@ struct ZipSink {
     level: u32,
 }
 
+/// Whether a zip entry of `len` uncompressed bytes must be written as ZIP64.
+///
+/// Without the `large_file` option the zip writer rejects an entry whose
+/// uncompressed or compressed size exceeds the 32-bit limit of the classic
+/// local header (PKWARE APPNOTE 4.5.3). Deflate can grow incompressible data
+/// slightly, so entries close to the limit are written as ZIP64 as well.
+/// Smaller entries keep the classic header, which every reader understands.
+fn zip_entry_needs_large_file(len: u64) -> bool {
+    const LIMIT: u64 = u32::MAX as u64;
+    len.saturating_add(len / 256) >= LIMIT
+}
+
 impl EntrySink for ZipSink {
     fn add(&mut self, entry: &IndexEntry, data: &[u8]) -> anyhow::Result<()> {
         use zip::CompressionMethod;
@@ -493,6 +505,7 @@ impl EntrySink for ZipSink {
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(self.level as i64))
             .last_modified_time(mtime_to_zip_datetime(entry.mtime_ms))
+            .large_file(zip_entry_needs_large_file(data.len() as u64))
             .into_full_options();
         if let Some(secs) = extended_timestamp_seconds(entry.mtime_ms) {
             let mut field = [0u8; 5];
@@ -627,5 +640,35 @@ fn mtime_to_zip_datetime(mtime_ms: i64) -> zip::DateTime {
             zip::DateTime::try_from(pdt).unwrap_or_default()
         }
         None => zip::DateTime::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::zip_entry_needs_large_file;
+
+    const ZIP_32BIT_LIMIT: u64 = u32::MAX as u64;
+
+    #[test]
+    fn zip_entries_under_the_32_bit_limit_use_plain_headers() {
+        assert!(!zip_entry_needs_large_file(0));
+        assert!(!zip_entry_needs_large_file(16 * 1024 * 1024));
+        assert!(!zip_entry_needs_large_file(1024 * 1024 * 1024));
+    }
+
+    #[test]
+    fn zip_entries_at_or_over_the_32_bit_limit_use_zip64() {
+        assert!(zip_entry_needs_large_file(ZIP_32BIT_LIMIT));
+        assert!(zip_entry_needs_large_file(ZIP_32BIT_LIMIT + 1));
+        assert!(zip_entry_needs_large_file(5 * 1024 * 1024 * 1024));
+        assert!(zip_entry_needs_large_file(u64::MAX));
+    }
+
+    #[test]
+    fn zip_entries_whose_deflated_size_could_pass_the_limit_use_zip64() {
+        // Incompressible data grows slightly when deflated, and the zip
+        // writer rejects a compressed size over the limit without ZIP64.
+        assert!(zip_entry_needs_large_file(ZIP_32BIT_LIMIT - 1));
+        assert!(zip_entry_needs_large_file(ZIP_32BIT_LIMIT - 1024 * 1024));
     }
 }
