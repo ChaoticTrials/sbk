@@ -488,13 +488,16 @@ Stage 1 [parallel, per file]   — enumeration, filtering, preprocessing
   walkdir produces (absolute_path, relative_path, metadata) for every file.
   Entries are counted in three separate classes, so the archive never has a
   silent gap: files rejected by a filter (and the output archive itself) are
-  an intentional selection; symlinks and names containing a backslash are
-  unsupported and skipped with a warning; walkdir errors, metadata errors and
+  an intentional selection; symlinks and names containing a backslash or
+  bytes that are not valid UTF-8 are unsupported and skipped with a warning; walkdir errors, metadata errors and
   read errors on files that passed the filters are failures (see below). Relative paths are built by joining path
   components with `/` (never by rewriting backslashes, which are ordinary
   file-name characters on Unix); a file whose relative path still contains a
   backslash cannot be stored faithfully and is skipped with a warning, like a
-  symlink. If the output path lies inside world_dir,
+  symlink. Index paths are UTF-8, so a path with any component that is not
+  valid UTF-8 (possible on Unix) is skipped with a warning too, instead of
+  being stored lossily; this keeps every index path unique and restorable
+  under its original name. If the output path lies inside world_dir,
   it is skipped during enumeration so the archive never tries to include
   itself.
   Rayon par_iter() over this list. For each file, each thread independently:
@@ -683,7 +686,9 @@ NOTES:
     The output is finished completely (zip central directory, or tar end blocks plus the
     final gzip/xz block and trailer) and synced to disk before success is reported; a write
     error at any point, including the last byte, makes the command exit non-zero.
-    other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress.
+    other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress,
+    so entries it cannot store (symlinks, names containing a backslash or bytes that are not
+    valid UTF-8) are skipped with a warning.
     zip → SBK preserves each zip entry's mtime, and rejects zip entries whose names would
     escape the extraction directory (zip-slip guard).
     tar.gz → SBK reads every gzip member of a multi-member gzip stream (RFC 1952), so
@@ -710,9 +715,9 @@ After the compression run completes, print:
 Scanned 1,402 files → included 1,247  (155 skipped by filters)
 ```
 
-When symlinks or names that cannot be stored (containing a backslash) were skipped, the count is reported separately and is not folded into the filter count:
+When symlinks or names that cannot be stored (containing a backslash or bytes that are not valid UTF-8) were skipped, the count is reported separately and is not folded into the filter count:
 ```
-Scanned 1,402 files → included 1,245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes))
+Scanned 1,402 files → included 1,245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes or invalid UTF-8))
 ```
 
 Files that passed the filters but could not be archived (a directory that cannot be walked, metadata that cannot be read, a file that cannot be read) are not part of this summary: they fail the run. A walk or metadata error is not a failure when an `--exclude` pattern already rejects the entry (for a directory that cannot be listed, a pattern that matches `<dir>/`, such as `dir/**`). Every other such failure is collected, the `.part` file is discarded before the frame directory is written, an existing archive at the output path is left untouched, and `sbk` exits with status 1 after printing the error (also with `--quiet`) with the number of affected files and up to 20 of their paths and reasons.

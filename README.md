@@ -76,7 +76,7 @@ sbk compress <world_dir> [OPTIONS]
 
 `--exclude` and `--include` are mutually exclusive.
 
-If a file that passes the filters cannot be read, or a directory cannot be walked, `compress` exits with status 1 and does not write an archive (an existing archive at the output path is left untouched). Make the paths readable, or exclude them with `--exclude` (for a directory, a pattern such as `"dir/**"`; `--exclude` cannot be combined with `--include`), and run again. Symlinks and file names containing a backslash are not supported: they are skipped with a warning and counted separately from filter skips.
+If a file that passes the filters cannot be read, or a directory cannot be walked, `compress` exits with status 1 and does not write an archive (an existing archive at the output path is left untouched). Make the paths readable, or exclude them with `--exclude` (for a directory, a pattern such as `"dir/**"`; `--exclude` cannot be combined with `--include`), and run again. Symlinks, file names containing a backslash, and file names that are not valid UTF-8 are not supported: they are skipped with a warning and counted separately from filter skips.
 
 #### Multi-pattern usage
 

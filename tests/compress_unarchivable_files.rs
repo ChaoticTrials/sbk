@@ -1,16 +1,23 @@
 //! Compression must not silently drop files that passed the filters but could
 //! not be archived (unreadable files, directories that cannot be walked), and
 //! its summary must keep filter skips apart from unsupported entries.
+//! Names that cannot be stored faithfully as UTF-8 index paths are unsupported
+//! entries: they are skipped with a warning instead of being archived lossily.
 
 #![cfg(unix)]
 
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{Seek, SeekFrom};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use sbk::filter::{CompressOptions, FilterMode};
 use sbk::format::header::Algorithm;
+use sbk::format::index::IndexEntry;
 use tempfile::tempdir;
 
 fn opts(output: &Path) -> CompressOptions {
@@ -260,5 +267,98 @@ fn summary_separates_filter_skips_from_unsupported_entries() {
     assert!(
         stdout.contains("2 unsupported"),
         "symlink and backslash name are unsupported entries: {stdout}"
+    );
+}
+
+fn read_archive_index(archive: &Path) -> Vec<IndexEntry> {
+    let mut f = fs::File::open(archive).unwrap();
+    let header = sbk::format::header::read_header(&mut f).unwrap();
+    let codec = sbk::codec::from_algorithm(header.algorithm);
+    f.seek(SeekFrom::Start(header.index_offset)).unwrap();
+    sbk::format::index::read_index(
+        &mut f,
+        header.format_version,
+        &*codec,
+        header.index_compressed_size,
+        header.index_checksum,
+    )
+    .unwrap()
+}
+
+/// Create a file whose name is `raw` (bytes that are not valid UTF-8). Returns
+/// `None` when the filesystem refuses such names (some only accept UTF-8).
+fn write_non_utf8_file(dir: &Path, raw: &[u8], contents: &[u8]) -> Option<PathBuf> {
+    let path = dir.join(OsStr::from_bytes(raw));
+    fs::write(&path, contents).ok().map(|()| path)
+}
+
+#[test]
+fn non_utf8_names_are_skipped_instead_of_stored_lossily() {
+    let world = tempdir().unwrap();
+    fs::write(world.path().join("keep.bin"), b"keep").unwrap();
+    // Two names that differ only in their invalid byte: stored lossily, both
+    // would become the same index path.
+    if write_non_utf8_file(world.path(), b"a\xE9.txt", b"first").is_none()
+        || write_non_utf8_file(world.path(), b"a\xE8.txt", b"second").is_none()
+    {
+        return;
+    }
+    let dir = world.path().join(OsStr::from_bytes(b"dir\xFF"));
+    if fs::create_dir(&dir).is_err() {
+        return;
+    }
+    fs::write(dir.join("inner.bin"), b"inner").unwrap();
+
+    let out_dir = tempdir().unwrap();
+    let archive = out_dir.path().join("backup.sbk");
+    sbk::compress::compress(world.path(), &opts(&archive))
+        .expect("unsupported names are skipped, not errors");
+
+    let entries = read_archive_index(&archive);
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(
+        paths.iter().all(|p| !p.contains('\u{FFFD}')),
+        "no index path may contain a replacement character: {paths:?}"
+    );
+    let unique: HashSet<&str> = paths.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        paths.len(),
+        "duplicate index paths: {paths:?}"
+    );
+    assert_eq!(paths, vec!["keep.bin"], "only the UTF-8 name is archived");
+}
+
+#[test]
+fn non_utf8_name_is_reported_as_unsupported_with_a_warning() {
+    let world = tempdir().unwrap();
+    fs::write(world.path().join("keep.bin"), b"keep").unwrap();
+    if write_non_utf8_file(world.path(), b"a\xE9.txt", b"name").is_none() {
+        return;
+    }
+
+    let out_dir = tempdir().unwrap();
+    let archive = out_dir.path().join("backup.sbk");
+    let output = run_cli(&[
+        "compress",
+        world.path().to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+    ]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "unsupported entries are not errors"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Warning: skipping") && stderr.contains("not valid UTF-8"),
+        "stderr must warn about the skipped name: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("included 1 ") && stdout.contains("1 unsupported"),
+        "the non-UTF-8 name is counted as unsupported: {stdout}"
     );
 }

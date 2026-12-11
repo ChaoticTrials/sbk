@@ -146,7 +146,8 @@ where
     // Files rejected by --exclude/--include/--max-age/--since (and the output
     // archive itself): an intentional selection, not a problem.
     let mut filtered_out = 0u64;
-    // Entries sbk cannot represent (symlinks, names containing a backslash).
+    // Entries sbk cannot represent (symlinks, names containing a backslash or
+    // bytes that are not valid UTF-8).
     let mut unsupported = 0u64;
     // Files that passed the filters but could not be read or walked. Any entry
     // here fails the run, because the archive would silently lack them.
@@ -219,17 +220,29 @@ where
 
         total_scanned += 1;
         let abs_path = entry.path().to_path_buf();
+        let rel_os = abs_path.strip_prefix(world_dir).unwrap_or(&abs_path);
         // Join the path components with `/` instead of rewriting backslashes: on
         // Windows the separator is already split into components, while on Unix a
         // backslash is an ordinary character of a file name and must not become a
         // directory separator.
-        let rel = abs_path
-            .strip_prefix(world_dir)
-            .unwrap_or(&abs_path)
+        let Some(rel) = rel_os
             .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
+            .map(|c| c.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join("/"))
+        else {
+            // Index paths are UTF-8. A lossy conversion would restore the file
+            // under a different name, and two names that differ only in their
+            // invalid bytes would share one index path.
+            if !opts.quiet {
+                eprintln!(
+                    "Warning: skipping {} (file names that are not valid UTF-8 cannot be archived)",
+                    rel_os.display()
+                );
+            }
+            unsupported += 1;
+            continue;
+        };
 
         // Archive paths use `/` only and readers reject backslashes, so a name that
         // still contains one (possible on Unix) cannot be stored faithfully.
@@ -583,7 +596,7 @@ where
     if !opts.quiet && !hide_bars {
         let unsupported_note = if unsupported > 0 {
             format!(
-                ", {} unsupported (symlinks, names with backslashes)",
+                ", {} unsupported (symlinks, names with backslashes or invalid UTF-8)",
                 unsupported
             )
         } else {
