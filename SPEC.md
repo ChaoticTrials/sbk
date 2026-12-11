@@ -136,16 +136,16 @@ When both are set, the effective cutoff is `max(now_unix_ms - max_age_ms, since_
 
 ### 4.3 Pattern Filter (`--exclude` / `--include`)
 
-These two flags are mutually exclusive. The user may specify one or more glob patterns with each flag. Patterns are matched against the file's **relative path within the world directory** using forward slashes (e.g., `region/r.0.0.mca`, `playerdata/abc123.dat`). Matching uses `glob::Pattern::matches`. Patterns follow standard Unix glob syntax: `*` matches within one path segment, `**` matches across path separators.
+These two flags are mutually exclusive. The user may specify one or more glob patterns with each flag. Patterns are matched against the file's **relative path within the world directory** using forward slashes (e.g., `region/r.0.0.mca`, `playerdata/abc123.dat`). Matching uses `glob::Pattern::matches` with its default options, so `*` matches any run of characters including `/`: `*.zip` matches `backup.zip` and `a/b/backup.zip`, and `region/*.mca` also matches `region/sub/x.mca`. There is no way to restrict `*` to a single path segment. `**` is written as a whole path component to mean "everything below" (`DIM-1/**`) or "at any depth" (`**/*.json`). Extract patterns (8.3) use the same matching.
 
 **`--exclude <pattern> [<pattern>...]`**
 
 Include all files by default; exclude any file whose relative path matches at least one of the provided patterns.
 
 ```
---exclude "region/*.mca"              skip all overworld region files
+--exclude "region/*.mca"              skip every .mca file below region/, including subdirectories
 --exclude "DIM-1/**" "DIM1/**"        skip Nether and End entirely
---exclude "*.dat_old"                 skip all backup dat files
+--exclude "*.dat_old"                 skip all backup dat files, at any depth
 ```
 
 **`--include <pattern> [<pattern>...]`**
@@ -153,7 +153,7 @@ Include all files by default; exclude any file whose relative path matches at le
 Exclude all files by default; include only files whose relative path matches at least one of the provided patterns.
 
 ```
---include "region/*.mca"              only overworld region files
+--include "region/*.mca"              only .mca files below region/, including subdirectories
 --include "playerdata/**" "stats/**"  only player data
 --include "level.dat"                 only the root level file
 ```
@@ -484,7 +484,7 @@ The index contains only files that passed all compression filters. Excluded file
 ### 7.1 Compression Thread Pipeline
 
 ```
-Stage 1 [parallel, per file]   — enumeration, filtering, preprocessing
+Stage 1 [single-threaded, metadata only]   — enumeration and filtering
   walkdir produces (absolute_path, relative_path, metadata) for every file.
   Entries are counted in separate classes, so the archive never has a
   silent gap: files rejected by a filter (and the output archive itself) are
@@ -502,23 +502,27 @@ Stage 1 [parallel, per file]   — enumeration, filtering, preprocessing
   under its original name. If the output path lies inside world_dir,
   it is skipped during enumeration so the archive never tries to include
   itself.
-  Rayon par_iter() over this list. For each file, each thread independently:
+  The walk is a single thread and never reads file contents. For each file:
     a. Reads mtime_ms from metadata.
     b. Calls accept(rel_path, mtime_ms, now_ms, max_age_ms, since_ms, &filter).
-       → false: skip immediately. Increment atomic skip counter. Done.
-    c. Reads file bytes from disk.
-    d. Computes file_checksum = xxHash32(original_bytes).
-    e. Runs the appropriate preprocessor, then computes
-       stream_checksum = xxHash32(preprocessed_bytes).
-    f. Returns (Group, IndexEntryStub, preprocessed_bytes).
-
-Stage 1a [parallel, per chunk within one MCA file]
-  Inside preprocess_mca(), occupied chunk slots are decompressed in parallel.
-  Results collected, then sorted by Hilbert index (cheap; ≤ 1024 elements).
+       → false: counts the file as skipped by filters and moves on.
+    c. Classifies the file into its group by extension and records
+       (absolute path, relative path, mtime_ms).
+  Each group's list is then sorted by relative path, which makes the archive
+  independent of the thread count and of the order the filesystem lists files.
 
 Stage 2 [streaming, per group]   — frame assembly + compression + writing
   For each group 0 → 3, files are processed in path-sorted order.
-  Files within each group are preprocessed in parallel batches of N (= thread count).
+  Files within each group are preprocessed in parallel batches of N (= thread count),
+  using Rayon par_iter(). For each file, each thread independently:
+    a. Reads the file bytes from disk.
+    b. Computes file_checksum = xxHash32(original_bytes).
+    c. Runs the appropriate preprocessor, then computes
+       stream_checksum = xxHash32(preprocessed_bytes).
+    d. Returns the preprocessed bytes and the index entry fields.
+  Stage 2a [parallel, per chunk within one MCA file]: inside preprocess_mca(),
+  occupied chunk slots are decompressed in parallel. Results are collected,
+  then sorted by Hilbert index (cheap; <= 1024 elements).
   Preprocessed bytes are drained in sorted order into a 16 MiB frame buffer.
   When the frame buffer reaches FRAME_SIZE, the frame is added to a compression batch.
   When the compression batch reaches N frames, all N are compressed in parallel
@@ -528,7 +532,7 @@ Stage 3 [single-threaded, I/O bound]   — finalize
   1. Write 79 placeholder zero bytes for Fixed Header.
   2. Stream frame data for groups 0 → 3 (interleaved with Stage 2 above).
   3. Write Frame Directory (now fully known) immediately after the last frame.
-  4. Compress Index Block as a single xz stream; write it; record offset and sizes.
+  4. Compress the Index Block with the selected codec (the same algorithm as the frames); write it; record offset and sizes.
   5. Seek to byte 0. Write complete Fixed Header with all fields filled.
   6. Compute and write header_checksum.
 ```
@@ -575,7 +579,7 @@ Stage 3a [parallel, per chunk within one MCA reconstruction]
 - **File handles**: each thread writes to its own output file. No sharing.
 - **Directory creation**: `Mutex<HashSet<PathBuf>>` guards `create_dir_all`. Without this, concurrent threads may race creating the same parent directory.
 - **Frame cache**: decompressed frames live in a batch-scoped cache. Frames are added as their batch is decompressed and evicted as soon as no unwritten file references them, bounding peak memory to roughly one batch of frames plus in-flight reconstructions.
-- **Skip counter**: `std::sync::atomic::AtomicU64` counts filtered-out files from multiple threads without a mutex.
+- **Skip counters**: files skipped by filters, unsupported names and vanished files are counted outside the parallel workers (during the single-threaded walk, and for files that vanish before they are read, while pass 2 drains results in order), so the counters need no synchronization.
 - **Progress bars**: `indicatif::ProgressBar` is `Send + Sync`. Clone the handle and call `.inc(1)` from any thread.
 - **Rayon nesting**: one global pool handles both outer (per-file) and inner (per-chunk) parallelism via work-stealing. No thread over-subscription occurs.
 
@@ -612,7 +616,7 @@ Patterns for `sbk extract` follow the same glob syntax as the compression patter
 
 ```
 "region/r.0.0.mca"    exact file
-"region/*.mca"        all overworld region files
+"region/*.mca"        all region files below region/, including subdirectories
 "playerdata/**"       all player files including subdirectories
 "**/*.dat"            all NBT files anywhere
 "**"                  everything (equivalent to sbk decompress)
@@ -709,7 +713,7 @@ Before opening any files, validate:
 1. `--max-age` value is ≥ 1 if provided. Error if 0.
 2. `--since` value is a non-negative integer if provided.
 3. `--exclude` and `--include` are not both present.
-4. All glob patterns in `--exclude` / `--include` are syntactically valid. Error and list all invalid patterns if any fail.
+4. All glob patterns in `--exclude` / `--include` are syntactically valid. Error naming the first invalid pattern if any fail.
 5. `--level` is in range 1–9.
 6. `--algorithm` is `lzma2` or `zstd` (case-insensitive). Unknown values produce `SbkError::InvalidAlgorithm` and exit 1.
 7. `world_dir` exists and is a directory.
@@ -720,17 +724,17 @@ These checks all run before the Rayon pool is created and before `walkdir` trave
 
 After the compression run completes, print:
 ```
-Scanned 1,402 files → included 1,247  (155 skipped by filters)
+Scanned 1402 files → included 1247  (155 skipped by filters)
 ```
 
 When symlinks or names that cannot be stored (containing a backslash or bytes that are not valid UTF-8) were skipped, the count is reported separately and is not folded into the filter count:
 ```
-Scanned 1,402 files → included 1,245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes or invalid UTF-8))
+Scanned 1402 files → included 1245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes or invalid UTF-8))
 ```
 
 When files were deleted or renamed after enumeration and before they could be read (for example temporary save files of a running server), they are omitted from the archive, each with a warning on stderr (unless `--quiet`), and counted separately:
 ```
-Scanned 1,402 files → included 1,246  (155 skipped by filters, 1 vanished (deleted or renamed before they could be read))
+Scanned 1402 files → included 1246  (155 skipped by filters, 1 vanished (deleted or renamed before they could be read))
 ```
 
 A file has vanished only when its metadata lookup or its read fails with "not found" (`ENOENT`, `io::ErrorKind::NotFound`); this includes the second read of a file that is stored RAW after its preprocessing failed. A vanished file does not fail the run. A directory below the world directory that disappears while it is being walked is skipped with the same warning; it is not a file, so it adds nothing to the counts. The world directory itself is never treated as vanished. Every other error, including permission errors and a path whose parent was replaced by a file (`ENOTDIR`), is a failure as described next.
@@ -739,12 +743,12 @@ Files that passed the filters but could not be archived (a directory that cannot
 
 If `--max-age` was used, also print the computed cutoff as an absolute timestamp:
 ```
---max-age 3600000 ms  →  cutoff timestamp: 1735000000000  (2024-12-24 10:26:40 UTC)
+--max-age 3600000 ms  →  cutoff timestamp: 1735000000000
 ```
 
 If `--since` was used:
 ```
---since 1700000000000  (2023-11-14 22:13:20 UTC)
+--since 1700000000000
 ```
 
 ---
@@ -758,9 +762,11 @@ Benchmarks on a typical survival world (~1 GB):
 | Raw `.tar`                    | ~1000 MB        | no compression                                    |
 | `tar.gz` (gzip -9)            | ~750 MB         | per-file, small window                            |
 | `tar.xz` (LZMA preset 9)      | ~640 MB         | solid, best generic baseline                      |
-| **SBK lzma2 -l 9** (default)  | **~570–610 MB** | MCA stripping + Hilbert sort + solid LZMA2        |
+| **SBK lzma2 -l 9**            | **~570–610 MB** | MCA stripping + Hilbert sort + solid LZMA2        |
 | **SBK zstd -l 9**             | **~590–630 MB** | same preprocessing; slightly larger, much faster  |
 | **SBK zstd -l 1**             | **~640–680 MB** | fastest compress/decompress option                |
+
+The sizes above use the stated level. The defaults are `lzma2` at level 3.
 
 **Algorithm trade-offs:**
 

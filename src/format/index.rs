@@ -494,4 +494,24 @@ mod tests {
         e.file_checksum ^= 1;
         assert!(check_file_checksum(&e, bytes).is_err());
     }
+
+    #[test]
+    fn star_in_an_extract_pattern_also_matches_across_path_separators() {
+        let entry = |path: &str| IndexEntry {
+            path: path.to_string(),
+            ..sample(3, None)
+        };
+        let entries = vec![
+            entry("playerdata/a.dat"),
+            entry("playerdata/old/b.dat"),
+            entry("stats/c.json"),
+        ];
+        let matched = find_patterns(&entries, &["playerdata/*".to_string()]).unwrap();
+        let paths: Vec<&str> = matched.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["playerdata/a.dat", "playerdata/old/b.dat"]);
+
+        let matched = find_glob(&entries, "*.json").unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].path, "stats/c.json");
+    }
 }

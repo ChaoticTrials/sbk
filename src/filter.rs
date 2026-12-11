@@ -204,4 +204,40 @@ mod tests {
         ));
         assert!(accept("region/r.0.0.mca", 0, 0, None, None, &f, false));
     }
+
+    #[test]
+    fn star_in_an_exclude_pattern_also_matches_across_path_separators() {
+        let f = FilterMode::Exclude(vec![glob::Pattern::new("region/*.mca").unwrap()]);
+        assert!(!accept("region/r.0.0.mca", 0, 0, None, None, &f, false));
+        assert!(!accept("region/sub/x.mca", 0, 0, None, None, &f, false));
+        assert!(accept(
+            "DIM-1/region/r.0.0.mca",
+            0,
+            0,
+            None,
+            None,
+            &f,
+            false
+        ));
+
+        let f = FilterMode::Exclude(vec![glob::Pattern::new("*.zip").unwrap()]);
+        assert!(!accept("backup.zip", 0, 0, None, None, &f, false));
+        assert!(!accept("a/b/backup.zip", 0, 0, None, None, &f, false));
+    }
+
+    #[test]
+    fn star_in_an_include_pattern_also_matches_across_path_separators() {
+        let f = FilterMode::Include(vec![glob::Pattern::new("playerdata/*").unwrap()]);
+        assert!(accept("playerdata/abc.dat", 0, 0, None, None, &f, false));
+        assert!(accept(
+            "playerdata/old/abc.dat",
+            0,
+            0,
+            None,
+            None,
+            &f,
+            false
+        ));
+        assert!(!accept("stats/abc.json", 0, 0, None, None, &f, false));
+    }
 }
