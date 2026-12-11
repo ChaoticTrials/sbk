@@ -232,7 +232,37 @@ fn test03_max_age_excludes_old() {
 // ─── Test 4: --max-age boundary precision ────────────────────────────────────
 
 #[test]
-fn test04_max_age_boundary() {
+fn max_age_cutoff_is_inclusive_to_the_millisecond() {
+    use sbk::filter::accept;
+
+    // A fixed clock: compress captures its own `now_ms`, so the exact cutoff
+    // can only be pinned deterministically through `accept()`.
+    let now_ms: i64 = 1_700_000_000_000;
+    let max_age_ms: u64 = 1_000_000;
+    let cutoff_ms = now_ms - max_age_ms as i64;
+
+    assert!(accept(
+        "icon.png",
+        cutoff_ms,
+        now_ms,
+        Some(max_age_ms),
+        None,
+        &FilterMode::None,
+        false
+    ));
+    assert!(!accept(
+        "icon.png",
+        cutoff_ms - 1,
+        now_ms,
+        Some(max_age_ms),
+        None,
+        &FilterMode::None,
+        false
+    ));
+}
+
+#[test]
+fn max_age_includes_files_inside_the_window_and_excludes_older_ones() {
     let tmp = TempDir::new().unwrap();
     let world_dir = tmp.path().join("world");
     let archive = tmp.path().join("world.sbk");
@@ -240,15 +270,17 @@ fn test04_max_age_boundary() {
 
     make_test_world(&world_dir);
 
+    // compress reads the clock again after this point. The margin absorbs that
+    // delay, so the result does not depend on how long the setup takes.
     let now_ms = capture_now_ms();
-    let max_age_ms: u64 = 1_000_000;
+    let max_age_ms: u64 = 3_600_000;
+    let margin_ms: i64 = 60_000;
+    let cutoff_ms = now_ms - max_age_ms as i64;
 
-    // file A: exactly at cutoff (should be included)
-    set_mtime(&world_dir.join("icon.png"), now_ms - max_age_ms as i64);
-    // file B: just before cutoff (should be excluded)
+    set_mtime(&world_dir.join("icon.png"), cutoff_ms + margin_ms);
     set_mtime(
         &world_dir.join("advancements/player.json"),
-        now_ms - max_age_ms as i64 - 1,
+        cutoff_ms - margin_ms,
     );
 
     let opts = CompressOptions {
@@ -260,11 +292,11 @@ fn test04_max_age_boundary() {
 
     assert!(
         out_dir.join("icon.png").exists(),
-        "icon.png at cutoff should be included"
+        "icon.png inside the max-age window should be included"
     );
     assert!(
         !out_dir.join("advancements/player.json").exists(),
-        "player.json just before cutoff should be excluded"
+        "player.json older than the max-age window should be excluded"
     );
 }
 
