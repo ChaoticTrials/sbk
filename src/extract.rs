@@ -1,6 +1,5 @@
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +13,7 @@ use crate::classify::Group;
 use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
-use crate::format::header::read_header;
+use crate::format::header::open_archive;
 use crate::format::index::{
     check_file_checksum, find_patterns, read_index, validate_entries, validate_entry_path,
 };
@@ -98,9 +97,7 @@ where
         .ok();
 
     // Stage 1: read header, frame dir, index
-    let mut f =
-        File::open(archive).with_context(|| format!("failed to open '{}'", archive.display()))?;
-    let header = read_header(&mut f)?;
+    let (mut f, header) = open_archive(archive)?;
     let codec = codec::from_algorithm(header.algorithm);
     let decode_label = match header.algorithm {
         crate::format::header::Algorithm::Lzma2 => "XZ Decode    ",

@@ -4,6 +4,10 @@ use thiserror::Error;
 pub enum SbkError {
     #[error("Not an SBK archive (bad magic bytes)")]
     BadMagic,
+    #[error(
+        "File is too short to be an SBK archive: it is truncated or not an SBK archive (an SBK header needs at least {needed} bytes)"
+    )]
+    TruncatedHeader { needed: usize },
     #[error("Unsupported SBK format version: {0}")]
     UnsupportedVersion(u8),
     #[error("Header checksum mismatch")]

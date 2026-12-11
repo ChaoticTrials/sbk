@@ -1,6 +1,9 @@
 use crate::checksum::hash;
 use crate::error::SbkError;
+use anyhow::Context;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 
 pub const MAGIC: [u8; 8] = [0x53, 0x42, 0x4B, 0x21, 0x56, 0x31, 0x0D, 0x0A]; // "SBK!V1\r\n"
 pub const HEADER_DISK_SIZE: usize = 79;
@@ -111,7 +114,12 @@ pub fn write_placeholder(w: &mut impl Write) -> anyhow::Result<()> {
 pub fn read_header(r: &mut (impl Read + Seek)) -> anyhow::Result<Header> {
     r.seek(SeekFrom::Start(0))?;
     let mut buf = [0u8; HEADER_DISK_SIZE];
-    r.read_exact(&mut buf)?;
+    r.read_exact(&mut buf).map_err(|e| match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => anyhow::Error::from(SbkError::TruncatedHeader {
+            needed: HEADER_DISK_SIZE,
+        }),
+        _ => anyhow::Error::from(e),
+    })?;
 
     if buf[0..8] != MAGIC {
         return Err(SbkError::BadMagic.into());
@@ -161,4 +169,15 @@ pub fn read_header(r: &mut (impl Read + Seek)) -> anyhow::Result<Header> {
         index_raw_size: u64::from_le_bytes(buf[63..71].try_into().unwrap()),
         index_checksum: u32::from_le_bytes(buf[71..75].try_into().unwrap()),
     })
+}
+
+/// Opens the archive at `path` and reads its header.
+///
+/// Every failure names the archive, so callers report a short, truncated, or
+/// non-SBK file as `failed to read SBK header from '<path>': <reason>`.
+pub fn open_archive(path: &Path) -> anyhow::Result<(File, Header)> {
+    let mut f = File::open(path).with_context(|| format!("failed to open '{}'", path.display()))?;
+    let header = read_header(&mut f)
+        .with_context(|| format!("failed to read SBK header from '{}'", path.display()))?;
+    Ok((f, header))
 }

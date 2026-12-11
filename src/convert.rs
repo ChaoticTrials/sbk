@@ -10,7 +10,7 @@ use crate::classify::Group;
 use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
-use crate::format::header::read_header;
+use crate::format::header::open_archive;
 use crate::format::index::{
     IndexEntry, check_file_checksum, read_index, validate_entries, validate_entry_path,
 };
@@ -235,9 +235,7 @@ pub fn convert_from_sbk(
         .ok();
 
     // Stage 1: read header, frame dir, index
-    let mut f = File::open(archive)
-        .with_context(|| format!("failed to open archive '{}'", archive.display()))?;
-    let header = read_header(&mut f)?;
+    let (mut f, header) = open_archive(archive)?;
     let codec = codec::from_algorithm(header.algorithm);
 
     let frame_size = header.frame_size_bytes;

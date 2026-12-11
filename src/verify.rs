@@ -1,4 +1,3 @@
-use anyhow::Context;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -7,7 +6,7 @@ use crate::checksum::hash;
 use crate::codec;
 use crate::convert::load_frame_batch;
 use crate::format::frame_dir::read_frame_dir;
-use crate::format::header::read_header;
+use crate::format::header::open_archive;
 use crate::format::index::{
     check_file_checksum, has_checkable_checksum, read_index, validate_entries,
 };
@@ -41,9 +40,7 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
         .build_global()
         .ok();
 
-    let mut f =
-        File::open(archive).with_context(|| format!("failed to open '{}'", archive.display()))?;
-    let header = read_header(&mut f)?;
+    let (mut f, header) = open_archive(archive)?;
     let codec = codec::from_algorithm(header.algorithm);
 
     f.seek(SeekFrom::Start(header.frame_dir_offset))?;

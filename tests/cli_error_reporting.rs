@@ -202,3 +202,95 @@ fn extract_with_invalid_pattern_reports_the_glob_error_once() {
 
     assert_invalid_pattern_reports_glob_error_once(&out);
 }
+
+/// Runs `args_for(archive)` against an archive file holding `contents` and
+/// checks that the error names the archive and explains the header problem.
+fn assert_unreadable_header_error_names_path(
+    contents: &[u8],
+    reason_fragment: &str,
+    args_for: impl Fn(&str, &str) -> Vec<String>,
+) {
+    let tmp = tempdir().unwrap();
+    let archive = tmp.path().join("bad.sbk");
+    fs::write(&archive, contents).unwrap();
+    let archive_str = archive.to_str().unwrap();
+    let out_str = tmp.path().join("out").to_str().unwrap().to_string();
+    let args = args_for(archive_str, &out_str);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let out = run_sbk(&args);
+
+    assert_eq!(out.status.code(), Some(1), "args: {args:?}");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains(&format!("failed to read SBK header from '{archive_str}'")),
+        "error must name the archive path, got: {stderr}"
+    );
+    assert!(
+        stderr.contains(reason_fragment),
+        "error must say why the header is unreadable ({reason_fragment:?}), got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("failed to fill whole buffer"),
+        "error must not expose the bare I/O message, got: {stderr}"
+    );
+}
+
+const TOO_SHORT: &str = "too short to be an SBK archive";
+
+/// Builds a command line from an archive path and an output path.
+type CommandArgs = fn(&str, &str) -> Vec<String>;
+
+fn archive_commands() -> Vec<(&'static str, CommandArgs)> {
+    vec![
+        ("info", |a, _| vec!["info".into(), a.into()]),
+        ("verify", |a, _| vec!["verify".into(), a.into()]),
+        ("decompress", |a, o| {
+            vec!["decompress".into(), a.into(), "-o".into(), o.into()]
+        }),
+        ("extract", |a, o| {
+            vec![
+                "extract".into(),
+                a.into(),
+                "**".into(),
+                "-o".into(),
+                o.into(),
+            ]
+        }),
+        ("convert", |a, o| {
+            vec![
+                "convert".into(),
+                a.into(),
+                "--to".into(),
+                "zip".into(),
+                "-o".into(),
+                format!("{o}.zip"),
+            ]
+        }),
+    ]
+}
+
+#[test]
+fn every_archive_command_names_the_path_for_a_too_short_file() {
+    for (name, args_for) in archive_commands() {
+        println!("command: {name}");
+        assert_unreadable_header_error_names_path(b"junk\n", TOO_SHORT, args_for);
+    }
+}
+
+#[test]
+fn every_archive_command_names_the_path_for_an_empty_file() {
+    for (name, args_for) in archive_commands() {
+        println!("command: {name}");
+        assert_unreadable_header_error_names_path(b"", TOO_SHORT, args_for);
+    }
+}
+
+#[test]
+fn every_archive_command_names_the_path_for_a_file_with_the_wrong_magic() {
+    let not_sbk = vec![b'x'; 200];
+    for (name, args_for) in archive_commands() {
+        println!("command: {name}");
+        assert_unreadable_header_error_names_path(&not_sbk, "Not an SBK archive", args_for);
+    }
+}
