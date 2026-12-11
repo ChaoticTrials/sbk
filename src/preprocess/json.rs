@@ -163,8 +163,14 @@ mod tests {
     #[test]
     fn same_key_in_different_objects_is_fine() {
         // Repeating a key across *different* objects is not a duplicate.
-        let result = preprocess_json_from_bytes(b"{\"a\": {\"k\": 1}, \"b\": {\"k\": 2}, \"c\": [{\"k\": 3}, {\"k\": 4}]}").unwrap();
-        assert_eq!(result, b"{\"a\":{\"k\":1},\"b\":{\"k\":2},\"c\":[{\"k\":3},{\"k\":4}]}");
+        let result = preprocess_json_from_bytes(
+            b"{\"a\": {\"k\": 1}, \"b\": {\"k\": 2}, \"c\": [{\"k\": 3}, {\"k\": 4}]}",
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            b"{\"a\":{\"k\":1},\"b\":{\"k\":2},\"c\":[{\"k\":3},{\"k\":4}]}"
+        );
     }
 
     #[test]

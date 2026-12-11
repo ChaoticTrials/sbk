@@ -246,16 +246,15 @@ where
 
         // Never include the output archive in itself (e.g. re-running a backup
         // whose output path lies inside the world directory).
-        if let Some(out_abs) = &output_abs {
-            if abs_path.file_name() == out_abs.file_name()
-                && abs_path.canonicalize().is_ok_and(|p| &p == out_abs)
-            {
-                if !opts.quiet {
-                    eprintln!("Warning: skipping {} (it is the output archive)", rel);
-                }
-                filtered_out += 1;
-                continue;
+        if let Some(out_abs) = &output_abs
+            && abs_path.file_name() == out_abs.file_name()
+            && abs_path.canonicalize().is_ok_and(|p| &p == out_abs)
+        {
+            if !opts.quiet {
+                eprintln!("Warning: skipping {} (it is the output archive)", rel);
             }
+            filtered_out += 1;
+            continue;
         }
 
         let meta = match entry.metadata() {
@@ -298,8 +297,8 @@ where
     }
 
     // Sort each group by rel_path for deterministic output regardless of thread count.
-    for g in 0..4 {
-        files_by_group[g].sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    for group in &mut files_by_group {
+        group.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     }
 
     let total_included: u64 = files_by_group.iter().map(|v| v.len() as u64).sum();

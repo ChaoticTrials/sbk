@@ -72,7 +72,10 @@ fn non_gzip_dat_stored_raw_and_round_trips() {
 
     let (restored, group_id) = round_trip(world.path(), "level.dat");
     assert_eq!(restored, original, "non-gzip .dat must round-trip verbatim");
-    assert_eq!(group_id, 3, "failed NBT preprocess must reassign to RAW group");
+    assert_eq!(
+        group_id, 3,
+        "failed NBT preprocess must reassign to RAW group"
+    );
 }
 
 #[test]
@@ -85,7 +88,10 @@ fn zero_byte_dat_round_trips() {
     fs::write(world.path().join("other.bin"), b"padding").unwrap();
 
     let (restored, _group_id) = round_trip(world.path(), "empty.dat");
-    assert_eq!(restored, b"", "zero-byte .dat must round-trip byte-identical");
+    assert_eq!(
+        restored, b"",
+        "zero-byte .dat must round-trip byte-identical"
+    );
 }
 
 #[test]
@@ -96,7 +102,10 @@ fn invalid_json_stored_raw_and_round_trips() {
 
     let (restored, group_id) = round_trip(world.path(), "bad.json");
     assert_eq!(restored, original, "invalid .json must round-trip verbatim");
-    assert_eq!(group_id, 3, "failed JSON preprocess must reassign to RAW group");
+    assert_eq!(
+        group_id, 3,
+        "failed JSON preprocess must reassign to RAW group"
+    );
 }
 
 #[test]
@@ -110,7 +119,10 @@ fn corrupt_mca_stored_raw_and_round_trips() {
 
     let (restored, group_id) = round_trip(world.path(), "region/r.0.0.mca");
     assert_eq!(restored, original, "corrupt .mca must round-trip verbatim");
-    assert_eq!(group_id, 3, "failed MCA preprocess must reassign to RAW group");
+    assert_eq!(
+        group_id, 3,
+        "failed MCA preprocess must reassign to RAW group"
+    );
 }
 
 // Depends on preprocess_mca_from_bytes returning Err for inputs < 8192 bytes
@@ -123,7 +135,10 @@ fn tiny_mca_round_trips() {
     fs::write(world.path().join("region/r.9.9.mca"), &original).unwrap();
 
     let (restored, _group_id) = round_trip(world.path(), "region/r.9.9.mca");
-    assert_eq!(restored, original, "100-byte .mca must round-trip byte-identical");
+    assert_eq!(
+        restored, original,
+        "100-byte .mca must round-trip byte-identical"
+    );
 }
 
 // ─── H5: atomic output ───────────────────────────────────────────────────────
@@ -174,7 +189,10 @@ fn failed_compress_leaves_existing_output_untouched() {
     // Restore permissions before asserting so the tempdir can be cleaned up.
     fs::set_permissions(out_dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(result.is_err(), "compress must fail when no temp file can be created");
+    assert!(
+        result.is_err(),
+        "compress must fail when no temp file can be created"
+    );
     assert_eq!(
         fs::read(&archive).unwrap(),
         junk,

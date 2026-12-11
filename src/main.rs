@@ -34,15 +34,15 @@ fn run() -> anyhow::Result<()> {
             algorithm: algorithm_str,
         } => {
             // Validation
-            if let Some(age) = max_age {
-                if age == 0 {
-                    return Err(SbkError::InvalidMaxAge.into());
-                }
+            if let Some(age) = max_age
+                && age == 0
+            {
+                return Err(SbkError::InvalidMaxAge.into());
             }
-            if let Some(ts) = since {
-                if ts < 0 {
-                    return Err(SbkError::InvalidSinceTimestamp.into());
-                }
+            if let Some(ts) = since
+                && ts < 0
+            {
+                return Err(SbkError::InvalidSinceTimestamp.into());
             }
             if !exclude.is_empty() && !include.is_empty() {
                 return Err(SbkError::ConflictingFilters.into());
@@ -198,7 +198,7 @@ fn run() -> anyhow::Result<()> {
                             "--to is required when converting from SBK; valid values: zip, tar.gz, tar.xz"
                         )
                     })?;
-                    let format = sbk::convert::ConvertFormat::from_str(&to_str)
+                    let format = sbk::convert::ConvertFormat::parse(&to_str)
                         .filter(|f| *f != sbk::convert::ConvertFormat::Sbk)
                         .ok_or_else(|| {
                             anyhow::anyhow!(
@@ -226,14 +226,14 @@ fn run() -> anyhow::Result<()> {
                 }
                 // zip/tar.gz/tar.xz → SBK
                 from_format => {
-                    if let Some(ref to_str) = to {
-                        if to_str.to_lowercase() != "sbk" {
-                            return Err(anyhow::anyhow!(
-                                "cannot convert {:?} to '{}': only --to sbk is valid for non-SBK inputs",
-                                from_format,
-                                to_str
-                            ));
-                        }
+                    if let Some(ref to_str) = to
+                        && to_str.to_lowercase() != "sbk"
+                    {
+                        return Err(anyhow::anyhow!(
+                            "cannot convert {:?} to '{}': only --to sbk is valid for non-SBK inputs",
+                            from_format,
+                            to_str
+                        ));
                     }
                     let algorithm = match algorithm_str.to_lowercase().as_str() {
                         "lzma2" => Algorithm::Lzma2,

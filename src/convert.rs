@@ -27,7 +27,7 @@ pub enum ConvertFormat {
 }
 
 impl ConvertFormat {
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "sbk" => Some(Self::Sbk),
             "zip" => Some(Self::Zip),
@@ -106,14 +106,14 @@ pub fn convert_to_sbk(
                 // Restore the entry's mtime (assumed UTC) so it survives into
                 // the SBK index. Entries without a valid datetime keep the
                 // extraction time.
-                if let Some(dt) = entry.last_modified() {
-                    if let Ok(pdt) = time::PrimitiveDateTime::try_from(dt) {
-                        let secs = pdt.assume_utc().unix_timestamp();
-                        let ft = filetime::FileTime::from_unix_time(secs, 0);
-                        filetime::set_file_mtime(&out_path, ft).with_context(|| {
-                            format!("failed to set mtime on '{}'", out_path.display())
-                        })?;
-                    }
+                if let Some(dt) = entry.last_modified()
+                    && let Ok(pdt) = time::PrimitiveDateTime::try_from(dt)
+                {
+                    let secs = pdt.assume_utc().unix_timestamp();
+                    let ft = filetime::FileTime::from_unix_time(secs, 0);
+                    filetime::set_file_mtime(&out_path, ft).with_context(|| {
+                        format!("failed to set mtime on '{}'", out_path.display())
+                    })?;
                 }
             }
         }

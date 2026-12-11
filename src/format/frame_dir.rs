@@ -71,7 +71,7 @@ const MAX_FRAMES_PER_GROUP: usize = 1_000_000;
 /// allocations to one frame each.
 pub fn read_frame_dir(r: &mut impl Read, frame_size: u64) -> anyhow::Result<FrameDir> {
     let mut fd = FrameDir::new();
-    for g in 0..4usize {
+    for (g, group) in fd.groups.iter_mut().enumerate() {
         let mut count_buf = [0u8; 4];
         r.read_exact(&mut count_buf)?;
         let count = u32::from_le_bytes(count_buf) as usize;
@@ -83,7 +83,7 @@ pub fn read_frame_dir(r: &mut impl Read, frame_size: u64) -> anyhow::Result<Fram
                 MAX_FRAMES_PER_GROUP
             ));
         }
-        fd.groups[g] = Vec::with_capacity(count);
+        *group = Vec::with_capacity(count);
         for _ in 0..count {
             let mut buf = [0u8; 20];
             r.read_exact(&mut buf)?;
@@ -94,13 +94,13 @@ pub fn read_frame_dir(r: &mut impl Read, frame_size: u64) -> anyhow::Result<Fram
             if frame_raw_sz as u64 > frame_size {
                 return Err(anyhow::anyhow!(
                     "frame {} in group {} declares raw size {} exceeding frame size {}",
-                    fd.groups[g].len(),
+                    group.len(),
                     g,
                     frame_raw_sz,
                     frame_size
                 ));
             }
-            fd.groups[g].push(FrameEntry {
+            group.push(FrameEntry {
                 frame_offset,
                 frame_compressed_sz,
                 frame_raw_sz,

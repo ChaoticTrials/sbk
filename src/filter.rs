@@ -49,17 +49,17 @@ pub fn accept(
     }
 
     // 2. Relative age filter: file must be newer than (now - max_age_ms)
-    if let Some(age) = max_age_ms {
-        if mtime_ms < now_ms - age as i64 {
-            return false;
-        }
+    if let Some(age) = max_age_ms
+        && mtime_ms < now_ms - age as i64
+    {
+        return false;
     }
 
     // 3. Absolute timestamp filter: file mtime must be >= since_ms
-    if let Some(since) = since_ms {
-        if mtime_ms < since {
-            return false;
-        }
+    if let Some(since) = since_ms
+        && mtime_ms < since
+    {
+        return false;
     }
 
     // 4. Pattern filter

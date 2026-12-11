@@ -29,7 +29,7 @@ fn make_mca_bytes(chunks: &[(u8, u8, &[u8])]) -> Vec<u8> {
     for (x, z, cdata) in &compressed {
         let slot = (*z as usize) * 32 + (*x as usize);
         let total_len = 5 + cdata.len();
-        let required_sectors = (total_len + 4095) / 4096;
+        let required_sectors = total_len.div_ceil(4096);
         location_entries[slot] = (current_sector as u32, required_sectors as u8);
         sector_data.push((current_sector, cdata.clone()));
         current_sector += required_sectors;
@@ -712,9 +712,8 @@ fn test22_verify_corrupted() {
     fs::write(&archive, &bytes).unwrap();
 
     // verify should either return Ok(false) or error — either means corruption detected
-    match sbk::verify::verify(&archive, 2) {
-        Ok(ok) => assert!(!ok, "corrupted archive should fail verification"),
-        Err(_) => {} // also acceptable
+    if let Ok(ok) = sbk::verify::verify(&archive, 2) {
+        assert!(!ok, "corrupted archive should fail verification");
     }
 }
 
@@ -1407,8 +1406,8 @@ fn test_convert_invalid_format() {
     let tmp = TempDir::new().unwrap();
     let (_world_dir, _archive) = compress_test_world(&tmp);
 
-    // ConvertFormat::from_str should return None for unknown format
-    let fmt = sbk::convert::ConvertFormat::from_str("rar");
+    // ConvertFormat::parse should return None for unknown format
+    let fmt = sbk::convert::ConvertFormat::parse("rar");
     assert!(fmt.is_none(), "unknown format must return None");
 }
 
@@ -1752,7 +1751,12 @@ fn test_legacy_mcap_v1_archive_still_restores() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcap_v1_region.sbk");
 
     let mut f = fs::File::open(&fixture).unwrap();
-    assert_eq!(sbk::format::header::read_header(&mut f).unwrap().format_version, 1);
+    assert_eq!(
+        sbk::format::header::read_header(&mut f)
+            .unwrap()
+            .format_version,
+        1
+    );
     assert!(sbk::verify::verify(&fixture, 2).unwrap());
     sbk::decompress::decompress(&fixture, &out_dir, 2).unwrap();
 
@@ -2202,11 +2206,17 @@ fn test_verify_does_not_decompress_frames_no_entry_needs() {
     fs::write(world_dir.join("b.bin"), pattern(5, 5_000)).unwrap(); // frame 1
     sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
     // Drop a.bin from the index: b.bin is now the only RAW entry and starts in frame 1.
-    rewrite_index(&archive, None, |entries| entries.retain(|e| e.path != "a.bin"));
+    rewrite_index(&archive, None, |entries| {
+        entries.retain(|e| e.path != "a.bin")
+    });
     assert!(sbk::verify::verify(&archive, 2).unwrap());
 
     // Replace frame 0 with garbage of the same size and fix its frame checksum.
-    let mut f = fs::OpenOptions::new().read(true).write(true).open(&archive).unwrap();
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&archive)
+        .unwrap();
     let header = read_header(&mut f).unwrap();
     f.seek(SeekFrom::Start(header.frame_dir_offset)).unwrap();
     let mut fd = read_frame_dir(&mut f, header.frame_size_bytes).unwrap();
@@ -2352,12 +2362,12 @@ fn test_mca_lz4_chunk_shorter_than_declared_length_is_stored_verbatim() {
 /// Windows (rooted, UNC, backslash separators), or that are simply invalid. Sbk
 /// always writes `/` separators, so none of these can come from a real archive.
 const UNSAFE_ENTRY_PATHS: &[&str] = &[
-    "\\evil.txt",                // rooted, no drive
-    "..\\evil.txt",              // backslash traversal
-    "sub\\..\\..\\evil.txt",     // traversal hidden behind a backslash
+    "\\evil.txt",                  // rooted, no drive
+    "..\\evil.txt",                // backslash traversal
+    "sub\\..\\..\\evil.txt",       // traversal hidden behind a backslash
     "\\\\server\\share\\evil.txt", // UNC
-    "//server/share/evil.txt",   // UNC with forward slashes
-    "",                          // empty
+    "//server/share/evil.txt",     // UNC with forward slashes
+    "",                            // empty
 ];
 
 #[test]
@@ -2455,5 +2465,8 @@ fn test_directory_with_backslash_in_name_is_skipped_entirely() {
     sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
 
     assert!(!out_dir.join("weird").exists());
-    assert_eq!(fs::read_to_string(out_dir.join("keep.txt")).unwrap(), "keep");
+    assert_eq!(
+        fs::read_to_string(out_dir.join("keep.txt")).unwrap(),
+        "keep"
+    );
 }

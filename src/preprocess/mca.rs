@@ -511,7 +511,7 @@ mod tests {
     /// compression type byte and pre-encoded payload.
     fn make_mca_single_chunk_raw_payload(ctype: u8, payload: &[u8]) -> Vec<u8> {
         let total_len = 5 + payload.len();
-        let required_sectors = (total_len + 4095) / 4096;
+        let required_sectors = total_len.div_ceil(4096);
         let mut file = vec![0u8; (2 + required_sectors) * 4096];
 
         // Location table entry for slot 0: sector 2
@@ -836,8 +836,7 @@ mod tests {
             (7, 9, b"zero", 0),
             (1, 0, b"other", 42),
         ]);
-        let restored =
-            reconstruct_mca_bytes(&preprocess_mca_from_bytes(&mca).unwrap(), 2).unwrap();
+        let restored = reconstruct_mca_bytes(&preprocess_mca_from_bytes(&mca).unwrap(), 2).unwrap();
         assert_eq!(timestamp_at(&restored, 0, 0), 1_700_000_000);
         assert_eq!(timestamp_at(&restored, 31, 31), 0xFFFF_FFFF);
         assert_eq!(timestamp_at(&restored, 7, 9), 0);
