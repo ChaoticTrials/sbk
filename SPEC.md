@@ -458,7 +458,7 @@ Written last so all frame offsets are known. Compressed as a single stream using
 ```
 [entry_count: u64]
 For each IndexEntry (sorted by relative path, ascending):
-  [path_len:         u16]    byte length of the UTF-8 relative path string
+  [path_len:         u16]    byte length of the UTF-8 relative path string (at most 65535; writers fail instead of truncating)
   [path:             ...]    relative path, UTF-8, forward slashes, no leading slash
   [mtime_ms:         i64]    last-modified time in milliseconds since Unix epoch
   [group_id:         u8]     0=MCA  1=NBT  2=JSON  3=RAW
@@ -489,8 +489,9 @@ Stage 1 [single-threaded, metadata only]   — enumeration and filtering
   walkdir produces (absolute_path, relative_path, metadata) for every file.
   Entries are counted in separate classes, so the archive never has a
   silent gap: files rejected by a filter (and the output archive itself) are
-  an intentional selection; symlinks and names containing a backslash or
-  bytes that are not valid UTF-8 are unsupported and skipped with a warning;
+  an intentional selection; symlinks, names containing a backslash,
+  bytes that are not valid UTF-8, and relative paths longer than 65535 bytes
+  (the limit of the index's `path_len` field) are unsupported and skipped with a warning;
   files deleted or renamed between enumeration and read are vanished and
   skipped with a warning; walkdir errors, metadata errors and read errors on
   files that passed the filters are failures (see 9.2). Relative paths are built by joining path
@@ -500,7 +501,8 @@ Stage 1 [single-threaded, metadata only]   — enumeration and filtering
   symlink. Index paths are UTF-8, so a path with any component that is not
   valid UTF-8 (possible on Unix) is skipped with a warning too, instead of
   being stored lossily; this keeps every index path unique and restorable
-  under its original name. If the output path lies inside world_dir,
+  under its original name. A relative path longer than 65535 bytes does not fit the
+  index's `path_len` field and is skipped with a warning as well. If the output path lies inside world_dir,
   it is skipped during enumeration so the archive never tries to include
   itself.
   The walk is a single thread and never reads file contents. For each file:
@@ -702,8 +704,8 @@ NOTES:
     target and renamed onto it, so the link stays in place. An existing output that is not a
     regular file (/dev/null, a FIFO) cannot be replaced atomically and is written to directly.
     other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress,
-    so entries it cannot store (symlinks, names containing a backslash or bytes that are not
-    valid UTF-8) are skipped with a warning.
+    so entries it cannot store (symlinks, names containing a backslash, bytes that are not
+    valid UTF-8, or paths longer than 65535 bytes) are skipped with a warning.
     zip → SBK preserves each zip entry's mtime, and rejects zip entries whose names would
     escape the extraction directory (zip-slip guard).
     tar.gz/tar.xz → SBK fails, naming the entry, when an entry's path contains a ".." component
@@ -732,9 +734,9 @@ After the compression run completes, print:
 Scanned 1402 files → included 1247  (155 skipped by filters)
 ```
 
-When symlinks or names that cannot be stored (containing a backslash or bytes that are not valid UTF-8) were skipped, the count is reported separately and is not folded into the filter count:
+When symlinks or names that cannot be stored (containing a backslash, bytes that are not valid UTF-8, or more than 65535 bytes) were skipped, the count is reported separately and is not folded into the filter count:
 ```
-Scanned 1402 files → included 1245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes or invalid UTF-8))
+Scanned 1402 files → included 1245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes, invalid UTF-8 or more than 65535 bytes))
 ```
 
 When files were deleted or renamed after enumeration and before they could be read (for example temporary save files of a running server), they are omitted from the archive, each with a warning on stderr (unless `--quiet`), and counted separately:

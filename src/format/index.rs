@@ -5,6 +5,9 @@ use crate::error::SbkError;
 use crate::format::frame_dir::FrameDir;
 use std::io::{Read, Write};
 
+/// Longest path, in bytes, that an index entry can store: the path length is a `u16`.
+pub const MAX_PATH_BYTES: usize = u16::MAX as usize;
+
 /// One entry in the Index Block.
 #[derive(Debug, Clone)]
 pub struct IndexEntry {
@@ -78,8 +81,16 @@ fn serialize_raw(entries: &[IndexEntry], format_version: u8) -> anyhow::Result<V
     out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
     for e in entries {
         let path_bytes = e.path.as_bytes();
-        // path_len: u16
-        out.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+        // path_len: u16. A longer path would wrap and make the index unreadable.
+        let path_len = u16::try_from(path_bytes.len()).map_err(|_| {
+            anyhow::anyhow!(
+                "path is {} bytes long, but archive paths are limited to {} bytes: {}",
+                path_bytes.len(),
+                MAX_PATH_BYTES,
+                e.path
+            )
+        })?;
+        out.extend_from_slice(&path_len.to_le_bytes());
         out.extend_from_slice(path_bytes);
         out.extend_from_slice(&e.mtime_ms.to_le_bytes());
         out.push(e.group_id);

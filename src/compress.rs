@@ -14,7 +14,7 @@ use crate::format::frame_dir::{FrameDir, FrameEntry, write_frame_dir};
 use crate::format::header::{
     FORMAT_VERSION, HEADER_DISK_SIZE, Header, write_header, write_placeholder,
 };
-use crate::format::index::{IndexEntry, write_index};
+use crate::format::index::{IndexEntry, MAX_PATH_BYTES, write_index};
 use crate::part_file::PartFile;
 use crate::preprocess::json::preprocess_json_from_bytes;
 use crate::preprocess::mca::preprocess_mca_from_bytes;
@@ -57,6 +57,17 @@ fn is_vanished(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::NotFound
 }
 
+/// Why a relative path cannot be stored in the index, or `None` when it can.
+fn unsupported_name_reason(rel: &str) -> Option<&'static str> {
+    if rel.contains('\\') {
+        Some("file names containing a backslash cannot be archived")
+    } else if rel.len() > MAX_PATH_BYTES {
+        Some("paths longer than 65535 bytes cannot be archived")
+    } else {
+        None
+    }
+}
+
 fn warn_vanished(quiet: bool, path: &str) {
     if !quiet {
         eprintln!("Warning: skipping {path} (it was deleted or renamed before it could be read)");
@@ -74,7 +85,7 @@ fn summary_line(
     let mut extra = String::new();
     if unsupported > 0 {
         extra.push_str(&format!(
-            ", {unsupported} unsupported (symlinks, names with backslashes or invalid UTF-8)"
+            ", {unsupported} unsupported (symlinks, names with backslashes, invalid UTF-8 or more than 65535 bytes)"
         ));
     }
     if vanished > 0 {
@@ -296,13 +307,11 @@ where
         };
 
         // Archive paths use `/` only and readers reject backslashes, so a name that
-        // still contains one (possible on Unix) cannot be stored faithfully.
-        if rel.contains('\\') {
+        // still contains one (possible on Unix) cannot be stored faithfully. The
+        // index also stores each path length as a `u16`.
+        if let Some(reason) = unsupported_name_reason(&rel) {
             if !opts.quiet {
-                eprintln!(
-                    "Warning: skipping {} (file names containing a backslash cannot be archived)",
-                    rel
-                );
+                eprintln!("Warning: skipping {} ({reason})", rel);
             }
             unsupported += 1;
             continue;
@@ -719,8 +728,24 @@ mod tests {
         assert_eq!(
             summary_line(10, 6, 1, 2, 1),
             "Scanned 10 files → included 6  (1 skipped by filters, 2 unsupported \
-             (symlinks, names with backslashes or invalid UTF-8), 1 vanished (deleted or renamed before \
+             (symlinks, names with backslashes, invalid UTF-8 or more than 65535 bytes), 1 vanished (deleted or renamed before \
              they could be read))"
+        );
+    }
+
+    #[test]
+    fn unsupported_name_reason_rejects_paths_the_index_cannot_store() {
+        assert_eq!(unsupported_name_reason("region/r.0.0.mca"), None);
+        assert_eq!(
+            unsupported_name_reason("a\\b"),
+            Some("file names containing a backslash cannot be archived")
+        );
+        let longest = "a".repeat(crate::format::index::MAX_PATH_BYTES);
+        assert_eq!(unsupported_name_reason(&longest), None);
+        let too_long = "a".repeat(crate::format::index::MAX_PATH_BYTES + 1);
+        assert_eq!(
+            unsupported_name_reason(&too_long),
+            Some("paths longer than 65535 bytes cannot be archived")
         );
     }
 
