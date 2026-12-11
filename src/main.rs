@@ -16,6 +16,41 @@ fn main() {
     }
 }
 
+/// Whether `path` names the same open file as this process's standard output
+/// (`/dev/stdout`, `/dev/fd/1`, `/proc/self/fd/1`, or any other path to it).
+#[cfg(unix)]
+fn is_standard_output(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let (Ok(target), Ok(stdout)) = (std::fs::metadata(path), std::fs::metadata("/dev/stdout"))
+    else {
+        return false;
+    };
+    target.dev() == stdout.dev() && target.ino() == stdout.ino()
+}
+
+#[cfg(not(unix))]
+fn is_standard_output(_path: &Path) -> bool {
+    false
+}
+
+/// Print the conversion summary. When the archive itself is written to
+/// standard output the summary goes to standard error, so the stream carries
+/// only the archive bytes.
+fn report_converted(files: u64, output: &Path, secs: f64) {
+    let message = format!(
+        "Converted {} file(s) -> {} in {:.2}s.",
+        files,
+        output.display(),
+        secs
+    );
+    if is_standard_output(output) {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
+}
+
 /// Default archive path `<world name>.sbk` in the current directory.
 ///
 /// The name comes from the canonical world path, so `.` and `..` yield the
@@ -229,12 +264,7 @@ fn run() -> anyhow::Result<()> {
                     let t = Instant::now();
                     let n =
                         sbk::convert::convert_from_sbk(&archive, &output, format, threads, level)?;
-                    println!(
-                        "Converted {} file(s) → {} in {:.2}s.",
-                        n,
-                        output.display(),
-                        t.elapsed().as_secs_f64()
-                    );
+                    report_converted(n, &output, t.elapsed().as_secs_f64());
                 }
                 // zip/tar.gz/tar.xz → SBK
                 from_format => {
@@ -284,12 +314,7 @@ fn run() -> anyhow::Result<()> {
                         level,
                         algorithm,
                     )?;
-                    println!(
-                        "Converted {} file(s) → {} in {:.2}s.",
-                        n,
-                        output.display(),
-                        t.elapsed().as_secs_f64()
-                    );
+                    report_converted(n, &output, t.elapsed().as_secs_f64());
                 }
             }
         }
