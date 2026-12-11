@@ -68,6 +68,12 @@ fn unsupported_name_reason(rel: &str) -> Option<&'static str> {
     }
 }
 
+/// Warning for a file whose preprocessing failed and that is stored RAW instead.
+/// Uses the alternate format so wrapped causes are shown, not only the outermost context.
+fn preprocess_fallback_warning(group: Group, rel_path: &str, err: &anyhow::Error) -> String {
+    format!("Warning: {group:?} preprocess failed for {rel_path}: {err:#}; storing file raw")
+}
+
 fn warn_vanished(quiet: bool, path: &str) {
     if !quiet {
         eprintln!("Warning: skipping {path} (it was deleted or renamed before it could be read)");
@@ -483,8 +489,8 @@ where
                             Err(e) => {
                                 if !quiet {
                                     eprintln!(
-                                        "Warning: {:?} preprocess failed for {}: {} — storing file raw",
-                                        group_enum, fi.rel_path, e
+                                        "{}",
+                                        preprocess_fallback_warning(group_enum, &fi.rel_path, &e)
                                     );
                                 }
                                 return PreprocessOutcome::Deferred;
@@ -757,6 +763,25 @@ mod tests {
             unsupported_name_reason(&too_long),
             Some("paths longer than 65535 bytes cannot be archived")
         );
+    }
+
+    #[test]
+    fn preprocess_fallback_warning_includes_the_full_cause_chain() {
+        let err = anyhow::anyhow!("invalid gzip header").context("cannot read level.dat");
+        let warning = preprocess_fallback_warning(Group::Nbt, "world/level.dat", &err);
+        assert!(
+            warning.contains("cannot read level.dat: invalid gzip header"),
+            "warning should show every cause: {warning}"
+        );
+        assert!(warning.contains("world/level.dat"), "{warning}");
+    }
+
+    #[test]
+    fn preprocess_fallback_warning_uses_plain_punctuation() {
+        let err = anyhow::anyhow!("invalid gzip header");
+        let warning = preprocess_fallback_warning(Group::Nbt, "level.dat", &err);
+        assert!(warning.is_ascii(), "warning should be ASCII: {warning}");
+        assert!(warning.contains("storing file raw"), "{warning}");
     }
 
     #[test]
