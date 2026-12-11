@@ -2391,6 +2391,32 @@ fn test_mca_lz4_chunk_shorter_than_declared_length_is_stored_verbatim() {
     );
 }
 
+#[test]
+fn test_mca_lz4_chunk_larger_than_its_token_level_allows_is_stored_verbatim() {
+    // lz4-java writes token 0x26 (64 KiB limit) for a default stream. With the level
+    // nibble lowered to 0x24 (16 KiB limit) the 20000-byte block is rejected by
+    // lz4-java even though its payload and checksum are intact, so the region file
+    // must be archived verbatim.
+    let nbt: Vec<u8> = (0..20_000usize).map(|i| (i % 7) as u8).collect();
+    let compressed = lz4_flex::block::compress(&nbt);
+    let mut stream = make_lz4_java_stream(&compressed, nbt.len() as u32, lz4_java_checksum(&nbt));
+    stream[8] = 0x26;
+
+    let intact = make_mca_single_chunk(4, &stream);
+    assert_eq!(
+        read_mca_chunks(&round_trip_region(&intact))[0].3,
+        nbt,
+        "a block within its level's limit is still preprocessed"
+    );
+
+    stream[8] = 0x24;
+    let mca = make_mca_single_chunk(4, &stream);
+    assert!(
+        round_trip_region(&mca) == mca,
+        "region file with an over-limit LZ4 block must come back byte-identical"
+    );
+}
+
 // ─── Unsafe archive entry paths (Windows-style forms) ────────────────────────
 
 /// Entry paths a crafted archive could use to escape the output directory on

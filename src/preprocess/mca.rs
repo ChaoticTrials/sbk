@@ -23,6 +23,12 @@ const LZ4_BLOCK_MAGIC: &[u8; 8] = b"LZ4Block";
 /// Size of the per-block header: magic + token + compressed_len + decompressed_len + checksum.
 const LZ4_BLOCK_HEADER_LEN: usize = 8 + 1 + 4 + 4 + 4;
 
+/// A block's low token nibble is added to this to form its compression level, and the
+/// block may declare at most `1 << level` decompressed bytes
+/// (`LZ4BlockOutputStream.COMPRESSION_LEVEL_BASE`). The largest level, 10 + 15, is the
+/// 32 MiB cap on a block.
+const LZ4_BLOCK_COMPRESSION_LEVEL_BASE: u32 = 10;
+
 /// Seed of the XXH32 block checksum lz4-java's `LZ4BlockOutputStream` writes by default
 /// (`LZ4BlockOutputStream.DEFAULT_SEED`).
 const LZ4_BLOCK_CHECKSUM_SEED: u32 = 0x9747_b28c;
@@ -35,15 +41,16 @@ const LZ4_BLOCK_CHECKSUM_MASK: u32 = 0x0FFF_FFFF;
 /// vanilla Minecraft 24w04a+ with `region-file-compression: lz4`).
 ///
 /// Each block: 8-byte magic "LZ4Block", 1-byte token (high nibble = compression method:
-/// 0x10 raw, 0x20 LZ4-block-compressed; low nibble = compression level, ignored),
-/// compressed_len u32 LE, decompressed_len u32 LE, checksum u32 LE, then compressed_len
-/// payload bytes. A block with both lengths 0 is the end marker; clean EOF after a
-/// complete block also terminates the stream.
+/// 0x10 raw, 0x20 LZ4-block-compressed; low nibble = compression level, which caps
+/// decompressed_len at `1 << (10 + level)`), compressed_len u32 LE, decompressed_len u32
+/// LE, checksum u32 LE, then compressed_len payload bytes. A block with both lengths 0 is
+/// the end marker; clean EOF after a complete block also terminates the stream.
 ///
 /// Like lz4-java's `LZ4BlockInputStream` (which Minecraft uses to read these chunks), a
-/// block must decode to exactly decompressed_len bytes whose masked XXH32 matches the
-/// stored checksum. A block that fails either check is corrupt; decoding it anyway would
-/// turn data Minecraft rejects into a valid chunk on restore.
+/// block must not have only one of its lengths zero, must declare no more bytes than its
+/// level allows, and must decode to exactly decompressed_len bytes whose masked XXH32
+/// matches the stored checksum. A block that fails any of these checks is corrupt;
+/// decoding it anyway would turn data Minecraft rejects into a valid chunk on restore.
 fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -82,11 +89,23 @@ fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         if compressed_len == 0 && decompressed_len == 0 {
             break; // end marker
         }
-        // Java's LZ4BlockOutputStream caps a block at 32 MiB (1 << 25).
-        if decompressed_len > (1 << 25) {
+        // LZ4BlockInputStream.refill() rejects a block that declares a length without a
+        // payload, a payload without a length, or more bytes than its level allows.
+        if (decompressed_len == 0) != (compressed_len == 0) {
             return Err(anyhow::anyhow!(
-                "LZ4Block declared decompressed length {} exceeds the 32 MiB format limit",
+                "LZ4Block at offset {} declares {} compressed and {} decompressed bytes",
+                block_offset,
+                compressed_len,
                 decompressed_len
+            ));
+        }
+        let max_decompressed_len =
+            1usize << (LZ4_BLOCK_COMPRESSION_LEVEL_BASE + u32::from(token & 0x0F));
+        if decompressed_len > max_decompressed_len {
+            return Err(anyhow::anyhow!(
+                "LZ4Block declared decompressed length {} exceeds the {} bytes its level allows",
+                decompressed_len,
+                max_decompressed_len
             ));
         }
         if pos + compressed_len > data.len() {
@@ -754,6 +773,80 @@ mod tests {
         stream.extend_from_slice(&lz4_end_marker());
         let mca = make_mca_single_chunk_raw_payload(4, &stream);
         assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    /// A single LZ4-compressed block of `len` compressible bytes with the given token.
+    fn lz4_block_of_len(token: u8, len: usize) -> Vec<u8> {
+        let decoded: Vec<u8> = (0..len).map(|i| (i % 7) as u8).collect();
+        let compressed = lz4_flex::block::compress(&decoded);
+        let mut stream = make_lz4_block(token, &compressed, &decoded);
+        stream.extend_from_slice(&lz4_end_marker());
+        stream
+    }
+
+    #[test]
+    fn lz4_block_larger_than_its_token_level_allows_is_rejected() {
+        // Level nibble 4 allows 1 << 14 = 16384 bytes; lz4-java rejects a longer block.
+        let stream = lz4_block_of_len(0x24, (1 << 14) + 1);
+        let mca = make_mca_single_chunk_raw_payload(4, &stream);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn lz4_block_lowered_level_nibble_of_a_default_block_is_rejected() {
+        // lz4-java writes 0x26 for a block of up to 64 KiB; a flipped level nibble (0x24)
+        // shrinks the limit below this 20000-byte block.
+        let intact = lz4_block_of_len(0x26, 20_000);
+        let mca = make_mca_single_chunk_raw_payload(4, &intact);
+        assert!(preprocess_mca_from_bytes(&mca).is_ok());
+
+        let mut flipped = intact;
+        flipped[8] = 0x24;
+        let mca = make_mca_single_chunk_raw_payload(4, &flipped);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn lz4_raw_block_larger_than_its_token_level_allows_is_rejected() {
+        // Level nibble 0 allows 1 << 10 = 1024 bytes, for the raw method too.
+        let nbt = vec![0x5au8; 1025];
+        let stream = make_lz4_block(0x10, &nbt, &nbt);
+        let mca = make_mca_single_chunk_raw_payload(4, &stream);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn lz4_block_exactly_at_its_token_level_limit_is_accepted() {
+        for (token, len) in [(0x24u8, 1usize << 14), (0x20, 1 << 10), (0x25, 1 << 15)] {
+            let stream = lz4_block_of_len(token, len);
+            let mca = make_mca_single_chunk_raw_payload(4, &stream);
+            let chunks = parse_mcap(&preprocess_mca_from_bytes(&mca).unwrap());
+            assert_eq!(chunks.len(), 1, "token 0x{token:02x}");
+            assert_eq!(chunks[0].2.len(), len, "token 0x{token:02x}");
+        }
+    }
+
+    #[test]
+    fn lz4_block_declaring_zero_length_with_a_payload_is_rejected() {
+        // lz4-java rejects originalLen == 0 with compressedLen != 0. The payload (a token
+        // with no literals and no match) decodes to nothing, and the checksum is of the
+        // empty input, so only this header check can reject the block.
+        let stream = make_lz4_block_with_header(0x20, &[0x00], 0, lz4_java_checksum(&[]));
+        let mca = make_mca_single_chunk_raw_payload(4, &stream);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn lz4_block_declaring_a_length_without_a_payload_is_rejected() {
+        // lz4-java rejects originalLen != 0 with compressedLen == 0.
+        for token in [0x10u8, 0x26] {
+            let stream = make_lz4_block_with_header(token, &[], 16, lz4_java_checksum(&[0; 16]));
+            let mca = make_mca_single_chunk_raw_payload(4, &stream);
+            assert!(
+                preprocess_mca_from_bytes(&mca).is_err(),
+                "token 0x{token:02x}"
+            );
+        }
     }
 
     #[test]
