@@ -1,5 +1,8 @@
 use std::collections::HashMap;
 
+/// Returns the `stream_raw_size` bytes at `stream_offset` of a group's stream,
+/// joined from the decompressed `frames`. Errors if a frame is missing or any
+/// frame in the range is shorter than the stream layout requires.
 pub fn slice_from_frames(
     frames: &HashMap<(u8, u32), Vec<u8>>,
     group_id: u8,
@@ -39,6 +42,17 @@ pub fn slice_from_frames(
             ));
         }
         result.extend_from_slice(&frame[s..e]);
+    }
+    // A frame before the last one that is shorter than `frame_size` leaves the
+    // slice short without tripping the per-frame bounds above.
+    if result.len() as u64 != stream_raw_size {
+        return Err(anyhow::anyhow!(
+            "stream in group {} at offset {} is incomplete: expected {} bytes, frames hold {}",
+            group_id,
+            stream_offset,
+            stream_raw_size,
+            result.len()
+        ));
     }
     Ok(result)
 }

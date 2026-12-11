@@ -1,5 +1,7 @@
 use crate::checksum::hash;
 use crate::error::SbkError;
+use crate::format::frame_dir::FrameDir;
+use crate::format::index::IndexEntry;
 use anyhow::Context;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -138,6 +140,13 @@ pub fn read_header(r: &mut (impl Read + Seek)) -> anyhow::Result<Header> {
         return Err(SbkError::HeaderChecksumMismatch.into());
     }
 
+    if buf[9] != 0 {
+        return Err(anyhow::anyhow!(
+            "unsupported header flags {:#04x} (this version of sbk defines no flags)",
+            buf[9]
+        ));
+    }
+
     let algorithm = Algorithm::from_u8(buf[10])?;
 
     if buf[11..15] != [0u8; 4] {
@@ -169,6 +178,32 @@ pub fn read_header(r: &mut (impl Read + Seek)) -> anyhow::Result<Header> {
         index_raw_size: u64::from_le_bytes(buf[63..71].try_into().unwrap()),
         index_checksum: u32::from_le_bytes(buf[71..75].try_into().unwrap()),
     })
+}
+
+/// Checks the header's `file_count` and `frame_dir_size` against the index and
+/// frame directory that were parsed from the archive. Readers call it after
+/// reading both, so a header that misdescribes its archive is refused before any
+/// file is written or reported.
+pub fn validate_counts(
+    header: &Header,
+    frame_dir: &FrameDir,
+    entries: &[IndexEntry],
+) -> anyhow::Result<()> {
+    if header.file_count != entries.len() as u64 {
+        return Err(anyhow::anyhow!(
+            "header declares a file count of {}, but the index lists {} file(s)",
+            header.file_count,
+            entries.len()
+        ));
+    }
+    if header.frame_dir_size != frame_dir.disk_size() {
+        return Err(anyhow::anyhow!(
+            "header declares a frame directory size of {} bytes, but the frame directory occupies {} bytes",
+            header.frame_dir_size,
+            frame_dir.disk_size()
+        ));
+    }
+    Ok(())
 }
 
 /// Opens the archive at `path` and reads its header.

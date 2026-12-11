@@ -10,7 +10,7 @@ use crate::classify::Group;
 use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
-use crate::format::header::open_archive;
+use crate::format::header::{open_archive, validate_counts};
 use crate::format::index::{
     IndexEntry, check_file_checksum, read_index, validate_entries, validate_entry_path,
 };
@@ -252,6 +252,7 @@ pub fn convert_from_sbk(
         header.index_raw_size,
         header.index_checksum,
     )?;
+    validate_counts(&header, &frame_dir, &all_entries)?;
     validate_entries(&all_entries, &frame_dir, frame_size)?;
 
     // Path traversal guard: no entry may escape the output.

@@ -16,12 +16,7 @@ impl Codec for Lzma2Codec {
         let mut dec = xz2::read::XzDecoder::new(compressed);
         let mut out = Vec::with_capacity(super::initial_capacity(expected_raw_size));
         dec.by_ref().take(cap).read_to_end(&mut out)?;
-        if out.len() > expected_raw_size as usize {
-            anyhow::bail!(
-                "lzma2 decompressed to more than declared {} bytes",
-                expected_raw_size
-            );
-        }
+        super::ensure_declared_len("lzma2", &out, expected_raw_size)?;
         Ok(out)
     }
 }

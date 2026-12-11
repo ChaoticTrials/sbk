@@ -13,7 +13,7 @@ use crate::classify::Group;
 use crate::codec;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
-use crate::format::header::open_archive;
+use crate::format::header::{open_archive, validate_counts};
 use crate::format::index::{
     case_collision_warning, check_file_checksum, find_patterns, read_index, validate_entries,
     validate_entry_path,
@@ -119,6 +119,7 @@ where
         header.index_raw_size,
         header.index_checksum,
     )?;
+    validate_counts(&header, &frame_dir, &all_entries)?;
     validate_entries(&all_entries, &frame_dir, frame_size)?;
     if show_bars && let Some(warning) = case_collision_warning(&all_entries) {
         eprintln!("Warning: {warning}");

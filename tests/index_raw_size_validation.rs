@@ -95,7 +95,7 @@ fn index_decompressing_to_less_than_declared_raw_size_is_rejected() {
     for algorithm in ALGORITHMS {
         let err = read_with_raw_size(algorithm, 0, |actual| actual + 1).unwrap_err();
         assert!(
-            err.to_string().contains("index raw size"),
+            err.to_string().contains("fewer than declared"),
             "{algorithm:?}: unexpected error: {err}"
         );
     }

@@ -6,7 +6,7 @@ use crate::checksum::hash;
 use crate::codec;
 use crate::convert::load_frame_batch;
 use crate::format::frame_dir::read_frame_dir;
-use crate::format::header::open_archive;
+use crate::format::header::{open_archive, validate_counts};
 use crate::format::index::{
     check_file_checksum, has_checkable_checksum, read_index, validate_entries,
 };
@@ -56,6 +56,7 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
         header.index_raw_size,
         header.index_checksum,
     )?;
+    validate_counts(&header, &frame_dir, &entries)?;
 
     // Verify frame checksums: read each batch sequentially, hash in parallel.
     // Reading all frames at once would consume O(total compressed size) of RAM;

@@ -18,12 +18,7 @@ impl Codec for ZstdCodec {
         let mut dec = zstd::stream::read::Decoder::new(std::io::Cursor::new(compressed))?;
         let mut out = Vec::with_capacity(super::initial_capacity(expected_raw_size));
         dec.by_ref().take(cap).read_to_end(&mut out)?;
-        if out.len() > expected_raw_size as usize {
-            anyhow::bail!(
-                "zstd decompressed to more than declared {} bytes",
-                expected_raw_size
-            );
-        }
+        super::ensure_declared_len("zstd", &out, expected_raw_size)?;
         Ok(out)
     }
 }

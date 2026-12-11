@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::classify::Group;
 use crate::codec;
 use crate::format::frame_dir::read_frame_dir;
-use crate::format::header::open_archive;
+use crate::format::header::{open_archive, validate_counts};
 use crate::format::index::{read_index, validate_entries};
 
 pub fn info(archive: &Path, list: bool) -> anyhow::Result<()> {
@@ -24,6 +24,7 @@ pub fn info(archive: &Path, list: bool) -> anyhow::Result<()> {
         header.index_raw_size,
         header.index_checksum,
     )?;
+    validate_counts(&header, &frame_dir, &entries)?;
     validate_entries(&entries, &frame_dir, header.frame_size_bytes)?;
 
     println!("SBK Archive: {}", archive.display());

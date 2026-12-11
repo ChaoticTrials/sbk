@@ -117,7 +117,7 @@ const MAX_INDEX_RAW_SIZE: u32 = 1024 * 1024 * 1024;
 /// Read and decompress the index block.
 /// `compressed_size` bytes will be read from `r` (which should be positioned at the index start).
 /// `raw_size` is the header's `index_raw_size`: decompression is bounded by it and the
-/// decompressed index must have exactly that length.
+/// decompressed index must have exactly that length (the codec enforces it).
 pub fn read_index(
     r: &mut impl Read,
     format_version: u8,
@@ -152,15 +152,8 @@ pub fn read_index(
         return Err(SbkError::IndexChecksumMismatch.into());
     }
 
-    // Decompress using the provided codec, bounded by the declared size.
+    // The codec bounds decompression by the declared size and rejects any other length.
     let raw = codec.decompress(&compressed, raw_limit)?;
-    if raw.len() as u64 != raw_size {
-        return Err(anyhow::anyhow!(
-            "index raw size mismatch: header declares {} bytes, index decompressed to {} bytes",
-            raw_size,
-            raw.len()
-        ));
-    }
 
     parse_raw(&raw, format_version)
 }

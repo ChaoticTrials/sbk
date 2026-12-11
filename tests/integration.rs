@@ -1854,6 +1854,7 @@ fn rewrite_index(
     header.index_compressed_size = compressed;
     header.index_raw_size = raw;
     header.index_checksum = checksum;
+    header.file_count = entries.len() as u64;
     f.seek(SeekFrom::Start(0)).unwrap();
     write_header(&mut f, &header).unwrap();
 }
