@@ -686,6 +686,8 @@ NOTES:
     other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress.
     zip → SBK preserves each zip entry's mtime, and rejects zip entries whose names would
     escape the extraction directory (zip-slip guard).
+    tar.gz → SBK reads every gzip member of a multi-member gzip stream (RFC 1952), so
+    entries stored after the first member are converted too.
 ```
 
 ### 9.1 Startup Validation (compress)

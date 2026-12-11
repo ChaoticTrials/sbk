@@ -120,7 +120,11 @@ pub fn convert_to_sbk(
         ConvertFormat::TarGz => {
             let file = File::open(archive)
                 .with_context(|| format!("failed to open '{}'", archive.display()))?;
-            let decoder = flate2::read::GzDecoder::new(file);
+            // A gzip file may consist of several concatenated members
+            // (RFC 1952, section 2.2). `GzDecoder` stops after the first one,
+            // and the tar reader would then end cleanly at an entry boundary
+            // and drop every entry stored in later members.
+            let decoder = flate2::read::MultiGzDecoder::new(file);
             let mut tar = tar::Archive::new(decoder);
             tar.unpack(temp_dir.path())
                 .with_context(|| format!("failed to unpack tar.gz '{}'", archive.display()))?;
