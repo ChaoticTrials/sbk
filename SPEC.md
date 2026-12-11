@@ -2,7 +2,7 @@
 
 ## 1. Project Overview
 
-`sbk` is a command-line tool written in Rust that compresses Minecraft Java Edition save directories into a single `.sbk` archive. The archive is significantly smaller than the original save, is not readable by Minecraft, and can be fully restored by the companion decompressor. Individual files or subtrees can be extracted without decompressing the entire archive.
+`sbk` is a command-line tool written in Rust that compresses Minecraft Java Edition save directories into a single `.sbk` archive. The archive is significantly smaller than the original save, is not readable by Minecraft, and can be fully restored by the companion decompressor: every archived file comes back at its original relative path. The archive stores files only, so a directory that contains no archived file (an empty directory, or one whose files were all filtered out or skipped) is not recreated. Individual files or subtrees can be extracted without decompressing the entire archive.
 
 ### Goals
 
@@ -508,6 +508,9 @@ Stage 1 [single-threaded, metadata only]   — enumeration and filtering
   it is skipped during enumeration so the archive never tries to include
   itself. world_dir may itself be a symlink to a directory: it is walked like the
   directory it names and is not counted as a skipped symlink.
+  Directories are traversed but never recorded: only files enter the index, and
+  restoring creates a directory only as the parent of a restored file. Directory
+  modification times are not stored either.
   The walk is a single thread and never reads file contents. For each file:
     a. Reads mtime_ms from metadata.
     b. Calls accept(rel_path, mtime_ms, now_ms, max_age_ms, since_ms, &filter).
