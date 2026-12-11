@@ -75,7 +75,7 @@ pub enum Commands {
     Compress {
         /// Path to the world directory
         world_dir: PathBuf,
-        /// Output archive path (default: <world_dir_name>.sbk)
+        /// Output archive file, not a directory (default: <world name>.sbk in the current directory)
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Number of threads, 1 to 256 (default: half of logical cores, min 1)

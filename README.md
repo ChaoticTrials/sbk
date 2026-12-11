@@ -62,7 +62,7 @@ sbk compress <world_dir> [OPTIONS]
 
 | Option                   | Default                       | Description                                                                        |
 |--------------------------|-------------------------------|------------------------------------------------------------------------------------|
-| `-o, --output <FILE>`    | `<world_dir>.sbk`             | Output archive path                                                                |
+| `-o, --output <FILE>`    | `<world_dir>.sbk`             | Output archive file (not a directory)                                              |
 | `-t, --threads <N>`      | half the logical CPUs (min 1) | Worker threads                                                                     |
 | `-l, --level <1–9>`      | `3`                           | Compression level                                                                  |
 | `-a, --algorithm <ALG>`  | `lzma2`                       | Compression algorithm: `lzma2` or `zstd`                                           |

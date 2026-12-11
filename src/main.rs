@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
@@ -14,6 +14,25 @@ fn main() {
         eprintln!("error: {}", e);
         process::exit(1);
     }
+}
+
+/// Default archive path `<world name>.sbk` in the current directory.
+///
+/// The name comes from the canonical world path, so `.` and `..` yield the
+/// name of the directory they refer to instead of an empty name. A path with
+/// no final component (the filesystem root) falls back to `world`.
+fn default_archive_path(world_dir: &Path) -> PathBuf {
+    let name = world_dir
+        .canonicalize()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| {
+            world_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "world".to_string());
+    PathBuf::from(format!("{name}.sbk"))
 }
 
 fn run() -> anyhow::Result<()> {
@@ -95,14 +114,7 @@ fn run() -> anyhow::Result<()> {
             };
 
             // Determine output path
-            let output = output.unwrap_or_else(|| {
-                let name = world_dir
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                PathBuf::from(format!("{}.sbk", name))
-            });
+            let output = output.unwrap_or_else(|| default_archive_path(&world_dir));
 
             let opts = CompressOptions {
                 output,

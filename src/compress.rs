@@ -153,6 +153,13 @@ fn compress_impl<F>(
 where
     F: Fn(usize, usize, &str),
 {
+    // Reject an unusable output before the walk: the archive could only be
+    // published by renaming a finished `.part` file over the path, which
+    // fails for a directory after the whole world has been compressed.
+    if opts.output.is_dir() {
+        return Err(SbkError::OutputIsDirectory(opts.output.clone()).into());
+    }
+
     let now_ms = capture_now_ms();
     let codec: Box<dyn Codec> = codec::from_algorithm(opts.algorithm);
 

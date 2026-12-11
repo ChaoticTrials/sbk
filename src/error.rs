@@ -39,6 +39,12 @@ pub enum SbkError {
         "{count} file(s) could not be archived, so no archive was written and any existing output was left untouched:\n{details}\nMake them readable, or exclude them with --exclude (use 'dir/**' for a directory; not available together with --include), and run again."
     )]
     FilesNotArchived { count: usize, details: String },
+    #[error(
+        "Output path '{}' is an existing directory; give -o a file name for the archive, for example '{}'",
+        .0.display(),
+        .0.join("world.sbk").display()
+    )]
+    OutputIsDirectory(std::path::PathBuf),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

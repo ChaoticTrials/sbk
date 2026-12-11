@@ -638,7 +638,9 @@ USAGE:
   sbk convert    <archive>    [OPTIONS]
 
 COMPRESS OPTIONS:
-  -o, --output  <file.sbk>           Default: <world_dir_name>.sbk in current dir
+  -o, --output  <file.sbk>           Default: <world_dir_name>.sbk in current dir, named after the
+                                     canonical world directory (so `.` and `..` resolve to their real
+                                     names). An existing directory is rejected before any file is read.
   -t, --threads <n>                  1 to 256; default: half of logical cores (min 1)
   -l, --level     <1-9>              Compression level; default 3. For zstd, mapped to 3–19 internally.
       --algorithm <lzma2|zstd>       Compression algorithm; default lzma2
