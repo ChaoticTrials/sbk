@@ -126,6 +126,51 @@ fn corrupt_mca_stored_raw_and_round_trips() {
     );
 }
 
+/// Region file with one chunk in slot 0 whose type-2 payload is `payload`.
+fn region_with_zlib_payload(payload: &[u8]) -> Vec<u8> {
+    let sectors = (5 + payload.len()).div_ceil(4096);
+    let mut file = vec![0u8; (2 + sectors) * 4096];
+    let entry = (2u32 << 8) | sectors as u32;
+    file[0..4].copy_from_slice(&entry.to_be_bytes());
+    let pos = 2 * 4096;
+    file[pos..pos + 4].copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+    file[pos + 4] = 2;
+    file[pos + 5..pos + 5 + payload.len()].copy_from_slice(payload);
+    file
+}
+
+#[test]
+fn mca_with_truncated_zlib_chunk_stored_raw_and_round_trips() {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let nbt: Vec<u8> = (0..4000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(6));
+    enc.write_all(&nbt).unwrap();
+    let stream = enc.finish().unwrap();
+
+    for (name, cut) in [
+        ("r.0.0.mca", stream.len() / 2),
+        ("r.1.0.mca", stream.len() - 4),
+    ] {
+        let world = tempdir().unwrap();
+        fs::create_dir_all(world.path().join("region")).unwrap();
+        let original = region_with_zlib_payload(&stream[..cut]);
+        fs::write(world.path().join("region").join(name), &original).unwrap();
+
+        let rel = format!("region/{name}");
+        let (restored, group_id) = round_trip(world.path(), &rel);
+        assert_eq!(
+            restored, original,
+            "{name}: torn zlib chunk must round-trip verbatim"
+        );
+        assert_eq!(group_id, 3, "{name}: torn zlib chunk must fall back to RAW");
+    }
+}
+
 // Depends on preprocess_mca_from_bytes returning Err for inputs < 8192 bytes
 // (owned by another change); with that in place the file is deferred to RAW.
 #[test]

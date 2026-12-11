@@ -68,7 +68,7 @@ Every file that passes the compression filters is assigned to exactly one of fou
 
 Classification is based purely on file extension. `session.lock` falls into `RAW` and is excluded by default; pass `--include-session-lock` to override.
 
-**Preprocessing fallback:** if MCA, NBT, or JSON preprocessing fails for a file — corrupt data, an unknown chunk compression type, a chunk whose length exceeds its sectors, a non-gzip `.dat`, invalid JSON, or any `.mca` smaller than 8192 bytes (too small to hold the location and timestamp tables) — the file is reassigned to the `RAW` group (group 3) and stored verbatim. Extraction restores it byte-identically. The archive format is unchanged by this fallback; the index simply records `group_id = 3` for the affected file.
+**Preprocessing fallback:** if MCA, NBT, or JSON preprocessing fails for a file — corrupt data, an unknown chunk compression type, a truncated zlib chunk, a chunk whose length exceeds its sectors, a non-gzip `.dat`, invalid JSON, or any `.mca` smaller than 8192 bytes (too small to hold the location and timestamp tables) — the file is reassigned to the `RAW` group (group 3) and stored verbatim. Extraction restores it byte-identically. The archive format is unchanged by this fallback; the index simply records `group_id = 3` for the affected file.
 
 ---
 
@@ -272,7 +272,7 @@ Slot index within the 1024-entry table: `slot = chunk_z_local * 32 + chunk_x_loc
 1. Parse all 1024 location table entries. Identify occupied slots (entry ≠ 0).
 2. For each occupied slot: seek to `sector_offset * 4096`, read `length` (u32 BE) and `compression_type` (u8). The chunk (`4 + length` bytes) must fit in the `sector_count` sectors the location table gives it (`4 + length <= sector_count * 4096`, so a `sector_count` of 0 is also invalid); otherwise the file is damaged and preprocessing fails (the whole MCA file then falls back to `RAW`, §3). Then decompress `length - 1` bytes:
    - Type 1 (gzip): `flate2::read::MultiGzDecoder`
-   - Type 2 (zlib): `flate2::read::ZlibDecoder`
+   - Type 2 (zlib): `flate2::Decompress` (RFC 1950). The stream must reach its end, including the Adler-32 trailer; a chunk that stops early or fails the checksum is corrupt, so preprocessing fails and the whole MCA file falls back to `RAW` storage (§3). Bytes after the stream end (sector padding) are ignored.
    - Type 3 (none): use bytes directly
    - Type 4 (LZ4, vanilla 24w04a+/1.20.5): Java LZ4Block stream framing (lz4-java `LZ4BlockOutputStream`), decoded with a pure-Rust LZ4 decoder. Each block header is `"LZ4Block"`, a token byte (high nibble `0x10` = stored, `0x20` = LZ4 block), `compressed_len` u32 LE, `decompressed_len` u32 LE and `checksum` u32 LE. As in lz4-java's `LZ4BlockInputStream`, every block must decode to exactly `decompressed_len` bytes, and `checksum` must equal XXH32 of those bytes with seed `0x9747b28c`, masked to its low 28 bits (`& 0x0FFFFFFF`). A block that fails either check is corrupt (Minecraft rejects it), so preprocessing fails and the whole MCA file falls back to `RAW` storage (§3). The original compression type is discarded; all chunks are always re-compressed as zlib on reconstruction.
    - Type with high bit set (external `.mcc` oversized chunk): not decoded inline. The whole MCA file falls back to `RAW` storage (lossless, see §3); the sibling `.mcc` file is archived verbatim anyway.

@@ -1,9 +1,9 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
-use flate2::Compression;
-use flate2::read::{MultiGzDecoder, ZlibDecoder};
+use flate2::read::MultiGzDecoder;
 use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use rayon::prelude::*;
 
 use crate::error::SbkError;
@@ -193,6 +193,39 @@ fn ensure_recompressed_fits(x: u8, z: u8, nbt: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Inflate a zlib stream (RFC 1950) and require that it reaches its end,
+/// including the Adler-32 trailer. A stream that stops early is a torn chunk:
+/// accepting its partial output would rebuild it as a valid stream of less data
+/// instead of preserving the file verbatim through the RAW fallback. Bytes after
+/// the stream end (sector padding) are ignored, as Minecraft does.
+fn inflate_complete_zlib_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    const MIN_GROWTH: usize = 64 * 1024;
+    let mut inflater = Decompress::new(true);
+    let mut out: Vec<u8> = Vec::with_capacity(data.len().saturating_mul(4).max(MIN_GROWTH));
+    loop {
+        if out.len() == out.capacity() {
+            out.reserve(out.capacity().max(MIN_GROWTH));
+        }
+        let consumed = inflater.total_in() as usize;
+        let produced = inflater.total_out();
+        let status =
+            inflater.decompress_vec(&data[consumed..], &mut out, FlushDecompress::Finish)?;
+        match status {
+            Status::StreamEnd => return Ok(out),
+            Status::Ok | Status::BufError => {
+                let progressed =
+                    inflater.total_in() as usize != consumed || inflater.total_out() != produced;
+                if !progressed {
+                    return Err(anyhow::anyhow!(
+                        "zlib chunk ends before its stream end after {} compressed bytes",
+                        consumed
+                    ));
+                }
+            }
+        }
+    }
+}
+
 /// Decompress a single MCA chunk's data bytes given the compression type.
 fn decompress_chunk(data: &[u8], ctype: u8) -> anyhow::Result<Vec<u8>> {
     match ctype {
@@ -201,11 +234,7 @@ fn decompress_chunk(data: &[u8], ctype: u8) -> anyhow::Result<Vec<u8>> {
             MultiGzDecoder::new(data).read_to_end(&mut out)?;
             Ok(out)
         }
-        2 => {
-            let mut out = Vec::new();
-            ZlibDecoder::new(data).read_to_end(&mut out)?;
-            Ok(out)
-        }
+        2 => inflate_complete_zlib_stream(data),
         3 => Ok(data.to_vec()),
         4 => decompress_lz4_block_stream(data),
         t if t >= 128 => Err(anyhow::anyhow!(
@@ -733,6 +762,61 @@ mod tests {
         stream[0] = b'X'; // corrupt the magic
         let mca = make_mca_single_chunk_raw_payload(4, &stream);
         assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    /// A complete zlib stream for `nbt`, as Minecraft writes chunk type 2.
+    fn zlib_stream(nbt: &[u8]) -> Vec<u8> {
+        zlib_compress_chunk(nbt).unwrap()
+    }
+
+    /// Incompressible-looking NBT-sized payload so a mid-stream cut loses real data.
+    fn sample_chunk_nbt() -> Vec<u8> {
+        (0..4000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn zlib_chunk_cut_mid_stream_is_rejected() {
+        let stream = zlib_stream(&sample_chunk_nbt());
+        let cut = &stream[..stream.len() / 2];
+        let mca = make_mca_single_chunk_raw_payload(2, cut);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn zlib_chunk_missing_only_its_adler32_is_rejected() {
+        let stream = zlib_stream(&sample_chunk_nbt());
+        let cut = &stream[..stream.len() - 4];
+        let mca = make_mca_single_chunk_raw_payload(2, cut);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn zlib_chunk_with_wrong_adler32_is_rejected() {
+        let mut stream = zlib_stream(&sample_chunk_nbt());
+        let last = stream.len() - 1;
+        stream[last] ^= 0x01;
+        let mca = make_mca_single_chunk_raw_payload(2, &stream);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn complete_zlib_chunk_is_accepted() {
+        let nbt = sample_chunk_nbt();
+        let mca = make_mca_single_chunk_raw_payload(2, &zlib_stream(&nbt));
+        let chunks = parse_mcap(&preprocess_mca_from_bytes(&mca).unwrap());
+        assert_eq!(chunks, vec![(0, 0, nbt)]);
+    }
+
+    #[test]
+    fn zlib_chunk_with_trailing_sector_padding_is_accepted() {
+        let nbt = sample_chunk_nbt();
+        let mut payload = zlib_stream(&nbt);
+        payload.extend_from_slice(&[0u8; 16]);
+        let mca = make_mca_single_chunk_raw_payload(2, &payload);
+        let chunks = parse_mcap(&preprocess_mca_from_bytes(&mca).unwrap());
+        assert_eq!(chunks, vec![(0, 0, nbt)]);
     }
 
     #[test]
