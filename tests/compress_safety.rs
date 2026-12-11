@@ -37,6 +37,7 @@ fn read_archive_index(archive: &Path) -> Vec<IndexEntry> {
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )
     .unwrap()

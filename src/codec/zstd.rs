@@ -16,7 +16,7 @@ impl Codec for ZstdCodec {
         use std::io::Read;
         let cap = expected_raw_size as u64 + 1;
         let mut dec = zstd::stream::read::Decoder::new(std::io::Cursor::new(compressed))?;
-        let mut out = Vec::with_capacity(expected_raw_size as usize);
+        let mut out = Vec::with_capacity(super::initial_capacity(expected_raw_size));
         dec.by_ref().take(cap).read_to_end(&mut out)?;
         if out.len() > expected_raw_size as usize {
             anyhow::bail!(

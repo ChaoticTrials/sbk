@@ -370,6 +370,7 @@ fn convert_to_sbk_preserves_zip_mtimes() {
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )
     .unwrap();

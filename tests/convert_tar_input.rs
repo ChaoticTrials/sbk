@@ -65,6 +65,7 @@ fn read_sbk_index(path: &Path) -> Vec<IndexEntry> {
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )
     .unwrap()

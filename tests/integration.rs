@@ -944,6 +944,7 @@ fn test28_malicious_index_entry_count_rejected() {
         2,
         &*codec,
         compressed_size,
+        raw.len() as u64,
         checksum,
     );
     assert!(result.is_err());
@@ -967,7 +968,7 @@ fn test29_malicious_index_compressed_size_rejected() {
     // 300 MiB > MAX_INDEX_COMPRESSED_SIZE (256 MiB)
     let huge: u64 = 300 * 1024 * 1024;
     let result =
-        sbk::format::index::read_index(&mut Cursor::new(Vec::<u8>::new()), 2, &*codec, huge, 0);
+        sbk::format::index::read_index(&mut Cursor::new(Vec::<u8>::new()), 2, &*codec, huge, 0, 0);
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(
@@ -1837,6 +1838,7 @@ fn rewrite_index(
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )
     .unwrap();
@@ -2038,6 +2040,7 @@ fn test_new_archives_store_stream_checksums_for_every_entry() {
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )
     .unwrap();

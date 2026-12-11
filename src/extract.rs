@@ -118,6 +118,7 @@ where
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )?;
     validate_entries(&all_entries, &frame_dir, frame_size)?;

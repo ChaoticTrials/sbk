@@ -428,6 +428,7 @@ The same algorithm applies uniformly to **all frames and the index block**. Ther
 - `frame_size_bytes` of 0 or greater than 1 GiB
 - any Frame Directory entry with `frame_raw_sz > frame_size_bytes`
 - any `IndexEntry.path` that could escape the output directory when extracted or converted (checked for every entry that is written): empty paths, NUL bytes, backslashes (writers only ever emit `/`), absolute paths (leading `/`, including UNC `//server/share`), any `..` component, and on Windows also `:` (drive-relative paths such as `C:x` and alternate data streams). The checks are deliberately platform-independent except for `:`, which is an ordinary file-name character on Linux and macOS
+- an `index_raw_size` above 1 GiB (rejected before the index is read), an `index_compressed_size` above 256 MiB, or an index that decompresses to more or fewer bytes than `index_raw_size`
 - after decompressing the index, any `IndexEntry` with `group_id > 3`, with `stream_offset + stream_raw_size` overflowing `u64`, or whose byte range extends beyond the total uncompressed frame span of its group
 
 ### 6.4 Frame Directory (at `frame_dir_offset`)

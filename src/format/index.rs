@@ -105,11 +105,14 @@ const MAX_INDEX_RAW_SIZE: u32 = 1024 * 1024 * 1024;
 
 /// Read and decompress the index block.
 /// `compressed_size` bytes will be read from `r` (which should be positioned at the index start).
+/// `raw_size` is the header's `index_raw_size`: decompression is bounded by it and the
+/// decompressed index must have exactly that length.
 pub fn read_index(
     r: &mut impl Read,
     format_version: u8,
     codec: &dyn Codec,
     compressed_size: u64,
+    raw_size: u64,
     expected_checksum: u32,
 ) -> anyhow::Result<Vec<IndexEntry>> {
     if compressed_size > MAX_INDEX_COMPRESSED_SIZE {
@@ -119,6 +122,16 @@ pub fn read_index(
             MAX_INDEX_COMPRESSED_SIZE
         ));
     }
+    let raw_limit = u32::try_from(raw_size)
+        .ok()
+        .filter(|&n| n <= MAX_INDEX_RAW_SIZE)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "index raw size {} exceeds sanity limit {}",
+                raw_size,
+                MAX_INDEX_RAW_SIZE
+            )
+        })?;
     let mut compressed = vec![0u8; compressed_size as usize];
     r.read_exact(&mut compressed)?;
 
@@ -128,8 +141,15 @@ pub fn read_index(
         return Err(SbkError::IndexChecksumMismatch.into());
     }
 
-    // Decompress using the provided codec
-    let raw = codec.decompress(&compressed, MAX_INDEX_RAW_SIZE)?;
+    // Decompress using the provided codec, bounded by the declared size.
+    let raw = codec.decompress(&compressed, raw_limit)?;
+    if raw.len() as u64 != raw_size {
+        return Err(anyhow::anyhow!(
+            "index raw size mismatch: header declares {} bytes, index decompressed to {} bytes",
+            raw_size,
+            raw.len()
+        ));
+    }
 
     parse_raw(&raw, format_version)
 }
@@ -441,8 +461,8 @@ mod tests {
         let codec = crate::codec::from_algorithm(crate::format::header::Algorithm::Zstd);
         let entries = vec![sample(0, Some(0xBBBB_BBBB))];
         let mut buf = Vec::new();
-        let (csz, _, sum) = write_index(&entries, 2, &*codec, 1, &mut buf).unwrap();
-        let back = read_index(&mut std::io::Cursor::new(buf), 2, &*codec, csz, sum).unwrap();
+        let (csz, raw, sum) = write_index(&entries, 2, &*codec, 1, &mut buf).unwrap();
+        let back = read_index(&mut std::io::Cursor::new(buf), 2, &*codec, csz, raw, sum).unwrap();
         assert_eq!(back[0].stream_checksum, Some(0xBBBB_BBBB));
         assert_eq!(back[0].file_checksum, 0xAAAA_AAAA);
     }
@@ -457,7 +477,7 @@ mod tests {
         let mut buf2 = Vec::new();
         let (_, raw2, _) = write_index(&entries, 2, &*codec, 1, &mut buf2).unwrap();
         assert_eq!(raw2, raw + 4);
-        let back = read_index(&mut std::io::Cursor::new(buf), 1, &*codec, csz, sum).unwrap();
+        let back = read_index(&mut std::io::Cursor::new(buf), 1, &*codec, csz, raw, sum).unwrap();
         assert_eq!(back[0].stream_checksum, None);
     }
 

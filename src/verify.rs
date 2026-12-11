@@ -56,6 +56,7 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )?;
 

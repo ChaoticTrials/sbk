@@ -35,6 +35,7 @@ fn archived_paths(archive: &Path) -> Vec<String> {
         header.format_version,
         &*codec,
         header.index_compressed_size,
+        header.index_raw_size,
         header.index_checksum,
     )
     .unwrap()
