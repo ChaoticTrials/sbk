@@ -474,6 +474,8 @@ Entries of `format_version` 1 archives end after `file_checksum`; readers MUST a
 
 **Checking per-file checksums:** before reconstructing an entry, readers MUST hash the entry's stream bytes (as sliced from the decompressed frames) and refuse to write or emit the file on a mismatch (error `File '<path>' checksum mismatch`). `RAW` entries (group 3, including files that fell back to RAW) are restored byte-identically, so the hash is compared with `file_checksum`. MCA, NBT and JSON entries are restored in a different, equivalent form than the original (chunks are recompressed, JSON is minified, NBT is re-gzipped), so `file_checksum` cannot be compared for them; the hash is compared with `stream_checksum` instead. Version-1 entries of those groups have no `stream_checksum` and are not checked.
 
+**Path uniqueness:** readers MUST reject an index, before writing or emitting any file, in which two entries resolve to the same path or one entry's path is a parent directory of another's (for example `a` and `a/b`). Empty and `.` components are ignored when comparing, so `x.txt` and `./x.txt` are the same path, and an entry that resolves to the output directory itself (`.`) is rejected. The comparison does not rely on the index being sorted. Paths that collide only when letter case is ignored (for example `Level.dat` and `level.dat`, or `A` and `a/b`) are distinct and accepted; `decompress` and `extract` print a warning naming two such paths, because a case-insensitive file system would make them collide.
+
 The index contains only files that passed all compression filters. Excluded files have no entry and cannot be extracted.
 
 ---

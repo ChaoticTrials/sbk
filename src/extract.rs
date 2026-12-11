@@ -15,7 +15,8 @@ use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::open_archive;
 use crate::format::index::{
-    check_file_checksum, find_patterns, read_index, validate_entries, validate_entry_path,
+    case_collision_warning, check_file_checksum, find_patterns, read_index, validate_entries,
+    validate_entry_path,
 };
 use crate::preprocess::{json::reconstruct_json, mca::reconstruct_mca, nbt::reconstruct_nbt};
 use crate::solid::extractor::slice_from_frames;
@@ -119,6 +120,9 @@ where
         header.index_checksum,
     )?;
     validate_entries(&all_entries, &frame_dir, frame_size)?;
+    if show_bars && let Some(warning) = case_collision_warning(&all_entries) {
+        eprintln!("Warning: {warning}");
+    }
 
     // Match patterns
     let matched = find_patterns(&all_entries, patterns)?;

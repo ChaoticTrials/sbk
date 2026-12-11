@@ -241,8 +241,11 @@ fn parse_raw(data: &[u8], format_version: u8) -> anyhow::Result<Vec<IndexEntry>>
 ///
 /// Rejects entries whose `group_id` is out of range, whose stream range
 /// overflows u64, or whose stream extends past the raw data actually covered
-/// by the group's frames. Callers should invoke this right after `read_index`
-/// so later arithmetic (frame ranges, `Vec::with_capacity`) is safe.
+/// by the group's frames. Also rejects an index in which two entries name the
+/// same path, or one entry's path is a directory prefix of another's, because
+/// such an index cannot be restored to a single consistent tree. Callers should
+/// invoke this right after `read_index` so later arithmetic (frame ranges,
+/// `Vec::with_capacity`) is safe and before any file is written.
 pub fn validate_entries(
     entries: &[IndexEntry],
     frame_dir: &FrameDir,
@@ -280,7 +283,307 @@ pub fn validate_entries(
             ));
         }
     }
-    Ok(())
+    match find_path_conflict(entries, false) {
+        None => Ok(()),
+        Some(PathConflict::Root { path }) => Err(anyhow::anyhow!(
+            "archive entry path '{path}' names the output directory itself"
+        )),
+        Some(PathConflict::Duplicate { first, second }) if first == second => Err(anyhow::anyhow!(
+            "archive lists the path '{first}' more than once"
+        )),
+        Some(PathConflict::Duplicate { first, second }) => Err(anyhow::anyhow!(
+            "archive paths '{first}' and '{second}' refer to the same file"
+        )),
+        Some(PathConflict::FileAndDirectory { file, nested }) => Err(anyhow::anyhow!(
+            "archive path '{file}' is both a file and a directory (it contains '{nested}')"
+        )),
+    }
+}
+
+/// Describe two entries that collide only because letter case is ignored, or
+/// `None` if there are none.
+///
+/// Such paths are distinct on a case-sensitive file system (the usual case on
+/// Linux) but collide on a case-insensitive one (default on Windows and macOS),
+/// where one file would silently replace the other or extraction would fail.
+/// This is not an error, since the archive itself is consistent; callers report
+/// it. Call it after `validate_entries`, so any conflict found here is caused by
+/// letter case alone.
+pub fn case_collision_warning(entries: &[IndexEntry]) -> Option<String> {
+    let detail = match find_path_conflict(entries, true)? {
+        PathConflict::Duplicate { first, second } => {
+            format!("archive paths '{first}' and '{second}' differ only by letter case")
+        }
+        PathConflict::FileAndDirectory { file, nested } => format!(
+            "archive path '{file}' is a file, but '{nested}' needs a directory of the same name apart from letter case"
+        ),
+        PathConflict::Root { path } => {
+            format!("archive entry path '{path}' names the output directory itself")
+        }
+    };
+    Some(format!(
+        "{detail}; on a case-insensitive file system they collide, so extraction may overwrite a file or fail"
+    ))
+}
+
+enum PathConflict<'a> {
+    /// An entry resolves to the output directory itself (`.`, `./`).
+    Root { path: &'a str },
+    /// Two entries resolve to the same path.
+    Duplicate { first: &'a str, second: &'a str },
+    /// `file` is an entry and also a parent directory of `nested`.
+    FileAndDirectory { file: &'a str, nested: &'a str },
+}
+
+/// How two entry paths relate once empty and `.` components are dropped.
+enum PathRelation {
+    /// The same sequence of components.
+    Same,
+    /// The first path is a proper parent directory of the second.
+    ParentOf,
+    /// The second path is a proper parent directory of the first.
+    ChildOf,
+    /// Neither contains the other; carries their sort order.
+    Apart(std::cmp::Ordering),
+}
+
+fn components(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').filter(|c| !c.is_empty() && *c != ".")
+}
+
+fn compare_components(a: &str, b: &str, fold: bool) -> std::cmp::Ordering {
+    if fold {
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .cmp(b.chars().flat_map(char::to_lowercase))
+    } else {
+        a.cmp(b)
+    }
+}
+
+/// Compare two paths component by component. Does not allocate.
+fn relate_paths(a: &str, b: &str, fold: bool) -> PathRelation {
+    let (mut a, mut b) = (components(a), components(b));
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return PathRelation::Same,
+            (None, Some(_)) => return PathRelation::ParentOf,
+            (Some(_), None) => return PathRelation::ChildOf,
+            (Some(x), Some(y)) => match compare_components(x, y, fold) {
+                std::cmp::Ordering::Equal => {}
+                other => return PathRelation::Apart(other),
+            },
+        }
+    }
+}
+
+/// First conflict between entry paths, or `None`.
+///
+/// Paths are compared as the file system resolves them when joined onto the output
+/// directory: empty and `.` components change nothing. With `fold`, letter case is
+/// ignored. The index is untrusted, so sorting is not assumed. The work is linear in
+/// the total path length and the memory proportional to the entry count, however
+/// long or deeply nested the paths are, because an index may be up to 1 GiB.
+fn find_path_conflict(entries: &[IndexEntry], fold: bool) -> Option<PathConflict<'_>> {
+    if let Some(e) = entries
+        .iter()
+        .find(|e| components(&e.path).next().is_none())
+    {
+        return Some(PathConflict::Root { path: &e.path });
+    }
+    match find_path_conflict_hashed(entries, fold) {
+        Ok(found) => found,
+        Err(HashCollision) => find_path_conflict_sorted(entries, fold),
+    }
+}
+
+/// Two different paths produced the same 64-bit hash.
+struct HashCollision;
+
+/// Keyed multiply-xor hash over a path's normalized components. The key is random
+/// per process, so an archive cannot be crafted to collide. Every hash hit is
+/// verified against the real paths, so a collision can only cost time, never
+/// produce a wrong answer.
+struct PathHash {
+    seed: u64,
+    multiplier: u64,
+    fold: bool,
+}
+
+impl PathHash {
+    fn new(fold: bool) -> Self {
+        use std::hash::BuildHasher;
+        let state = std::hash::RandomState::new();
+        PathHash {
+            seed: state.hash_one(0u8),
+            multiplier: state.hash_one(1u8) | 1,
+            fold,
+        }
+    }
+
+    #[inline]
+    fn feed(&self, h: u64, byte: u8) -> u64 {
+        (h ^ u64::from(byte)).wrapping_mul(self.multiplier)
+    }
+
+    /// Extend `h` by one component. `/` cannot occur inside a component, so
+    /// `ab` and `a/b` hash differently. With folding, the lowercase form of the
+    /// component is hashed as UTF-8, which keeps ASCII and non-ASCII spellings
+    /// of the same letters (such as the Kelvin sign and `k`) equal.
+    fn component(&self, mut h: u64, component: &str) -> u64 {
+        h = self.feed(h, b'/');
+        if !self.fold {
+            for &b in component.as_bytes() {
+                h = self.feed(h, b);
+            }
+        } else if component.is_ascii() {
+            for &b in component.as_bytes() {
+                h = self.feed(h, b.to_ascii_lowercase());
+            }
+        } else {
+            for c in component.chars().flat_map(char::to_lowercase) {
+                let mut buf = [0u8; 4];
+                for &b in c.encode_utf8(&mut buf).as_bytes() {
+                    h = self.feed(h, b);
+                }
+            }
+        }
+        h
+    }
+
+    /// Spread the bits of a running hash before it is used as a table key.
+    fn finish(h: u64) -> u64 {
+        let mut z = h ^ (h >> 30);
+        z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z ^= z >> 27;
+        z = z.wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+/// Each normalized component of `path` with the byte offset where it ends.
+fn components_with_end(path: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut pos = 0;
+    path.split('/').filter_map(move |c| {
+        let end = pos + c.len();
+        pos = end + 1;
+        (!c.is_empty() && c != ".").then_some((c, end))
+    })
+}
+
+/// Pass 1 hashes every entry path into a table and reports the first duplicate.
+/// Pass 2 looks up every proper parent directory of every entry. A bit filter in
+/// front of the table keeps the common miss cheap, since most prefixes are not
+/// entries. Callers must have rejected entries without components.
+fn find_path_conflict_hashed(
+    entries: &[IndexEntry],
+    fold: bool,
+) -> Result<Option<PathConflict<'_>>, HashCollision> {
+    use std::collections::HashMap;
+    use std::collections::hash_map::Entry;
+
+    let hasher = PathHash::new(fold);
+    let filter_bits = (entries.len().max(1) * 8).next_power_of_two().max(64);
+    let filter_mask = filter_bits as u64 - 1;
+    let mut filter = vec![0u64; filter_bits / 64];
+    let mut files: HashMap<u64, usize> = HashMap::with_capacity(entries.len());
+
+    for (i, e) in entries.iter().enumerate() {
+        let mut h = hasher.seed;
+        for (c, _) in components_with_end(&e.path) {
+            h = hasher.component(h, c);
+        }
+        let key = PathHash::finish(h);
+        match files.entry(key) {
+            Entry::Occupied(o) => {
+                let first = entries[*o.get()].path.as_str();
+                return match relate_paths(first, &e.path, fold) {
+                    PathRelation::Same => Ok(Some(PathConflict::Duplicate {
+                        first,
+                        second: &e.path,
+                    })),
+                    _ => Err(HashCollision),
+                };
+            }
+            Entry::Vacant(v) => {
+                v.insert(i);
+                let bit = (key & filter_mask) as usize;
+                filter[bit / 64] |= 1 << (bit % 64);
+            }
+        }
+    }
+
+    for e in entries {
+        let path = e.path.as_str();
+        let mut components = components_with_end(path).peekable();
+        let mut h = hasher.seed;
+        while let Some((c, end)) = components.next() {
+            h = hasher.component(h, c);
+            if components.peek().is_none() {
+                break; // the full path is not its own parent
+            }
+            let key = PathHash::finish(h);
+            let bit = (key & filter_mask) as usize;
+            if filter[bit / 64] & (1 << (bit % 64)) == 0 {
+                continue;
+            }
+            if let Some(&idx) = files.get(&key) {
+                let file = entries[idx].path.as_str();
+                return match relate_paths(file, &path[..end], fold) {
+                    PathRelation::Same => {
+                        Ok(Some(PathConflict::FileAndDirectory { file, nested: path }))
+                    }
+                    _ => Err(HashCollision),
+                };
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Reference implementation of `find_path_conflict`, by sorting.
+///
+/// Paths are compared as the file system resolves them when joined onto the output
+/// directory: empty and `.` components change nothing. With `fold`, letter case is
+/// ignored. Needs memory proportional to the entry count only, but the sort costs
+/// O(total path bytes * log entries) with a high constant, which is too slow for the
+/// largest accepted indexes; it is used only if the hashed check meets a hash
+/// collision, and as the specification the hashed check is tested against.
+///
+/// Entries are sorted by their component sequence, where a parent directory sorts
+/// immediately before everything below it. A parent and a path below it are then
+/// either adjacent or separated only by other paths below that parent, so comparing
+/// neighbors finds every duplicate and every file/directory conflict. The sort is
+/// stable, which keeps the result deterministic for a given index.
+fn find_path_conflict_sorted(entries: &[IndexEntry], fold: bool) -> Option<PathConflict<'_>> {
+    use std::cmp::Ordering;
+
+    if let Some(e) = entries
+        .iter()
+        .find(|e| components(&e.path).next().is_none())
+    {
+        return Some(PathConflict::Root { path: &e.path });
+    }
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(
+        |&i, &j| match relate_paths(&entries[i].path, &entries[j].path, fold) {
+            PathRelation::Same => Ordering::Equal,
+            PathRelation::ParentOf => Ordering::Less,
+            PathRelation::ChildOf => Ordering::Greater,
+            PathRelation::Apart(o) => o,
+        },
+    );
+    order.windows(2).find_map(|w| {
+        let (x, y) = (entries[w[0]].path.as_str(), entries[w[1]].path.as_str());
+        match relate_paths(x, y, fold) {
+            PathRelation::Same => Some(PathConflict::Duplicate {
+                first: x,
+                second: y,
+            }),
+            PathRelation::ParentOf => Some(PathConflict::FileAndDirectory { file: x, nested: y }),
+            _ => None,
+        }
+    })
 }
 
 /// Reject archive entry paths that could write outside the output directory.
@@ -521,6 +824,184 @@ mod tests {
         assert!(check_file_checksum(&e, bytes).is_ok());
         e.file_checksum ^= 1;
         assert!(check_file_checksum(&e, bytes).is_err());
+    }
+
+    fn entries_at(paths: &[&str]) -> Vec<IndexEntry> {
+        paths
+            .iter()
+            .map(|p| IndexEntry {
+                path: p.to_string(),
+                ..sample(3, None)
+            })
+            .collect()
+    }
+
+    fn conflict_free(paths: &[&str]) -> bool {
+        use crate::format::frame_dir::{FrameDir, FrameEntry};
+        let mut fd = FrameDir::new();
+        fd.groups[3].push(FrameEntry {
+            frame_offset: 79,
+            frame_compressed_sz: 1,
+            frame_raw_sz: 30,
+            frame_checksum: 0,
+        });
+        validate_entries(&entries_at(paths), &fd, 1 << 24).is_ok()
+    }
+
+    #[test]
+    fn file_and_directory_conflicts_are_found_when_other_entries_sort_between() {
+        // In byte order `a-b` sorts between `a` and `a/b`, so the pair is not adjacent.
+        assert!(!conflict_free(&["a", "a-b", "a/b"]));
+        // An index is untrusted and may not be sorted at all.
+        assert!(!conflict_free(&["a/b/c", "x", "a/b"]));
+        assert!(!conflict_free(&["a/b", "a"]));
+        assert!(!conflict_free(&["x", "x"]));
+        assert!(conflict_free(&["a", "a-b", "a.d/x", "ab/c"]));
+    }
+
+    #[test]
+    fn case_collision_is_reported_without_being_an_error() {
+        let entries = entries_at(&["Region/r.0.0.mca", "region/r.0.0.mca", "other"]);
+        let warning = case_collision_warning(&entries).unwrap();
+        assert!(warning.contains("Region/r.0.0.mca") && warning.contains("region/r.0.0.mca"));
+        assert!(conflict_free(&["Region/r.0.0.mca", "region/r.0.0.mca"]));
+        assert!(case_collision_warning(&entries_at(&["a", "b", "c/d"])).is_none());
+    }
+
+    #[test]
+    fn deeply_nested_maximum_length_paths_are_checked_quickly() {
+        // A u16 path length allows ~32K components per path. Hashing every prefix of
+        // each path separately would take minutes here.
+        let deep = "a/".repeat(32_700);
+        let paths: Vec<String> = (0..60).map(|i| format!("{deep}f{i}")).collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        assert!(conflict_free(&refs));
+        assert!(case_collision_warning(&entries_at(&refs)).is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "path conflict check is too slow: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn many_deep_paths_without_a_shared_prefix_need_no_per_component_memory() {
+        // Each path has its own first component, so a tree of components would need
+        // one node per component (millions here). The check only keeps one index per entry.
+        let deep = "a/".repeat(32_700);
+        let paths: Vec<String> = (0..300).map(|i| format!("d{i}/{deep}f")).collect();
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        assert!(conflict_free(&refs));
+        assert!(case_collision_warning(&entries_at(&refs)).is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "path conflict check is too slow: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Deterministic pseudo-random order, so a sorted input cannot hide a slow check.
+    fn shuffled(mut v: Vec<String>) -> Vec<String> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for i in (1..v.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            v.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+        v
+    }
+
+    #[test]
+    fn many_shuffled_paths_are_checked_quickly() {
+        let paths = shuffled(
+            (0..150_000)
+                .map(|i| format!("r{}/s{}/t{}/u{}/f{i}", i % 7, i % 101, i % 13, i % 3))
+                .collect(),
+        );
+        let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        assert!(conflict_free(&refs));
+        assert!(case_collision_warning(&entries_at(&refs)).is_none());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "path conflict check is too slow: {:?}",
+            started.elapsed()
+        );
+    }
+
+    fn describe(c: Option<PathConflict<'_>>) -> Option<(&'static str, String, String)> {
+        c.map(|c| match c {
+            PathConflict::Root { path } => ("root", path.to_string(), String::new()),
+            PathConflict::Duplicate { first, second } => {
+                ("dup", first.to_string(), second.to_string())
+            }
+            PathConflict::FileAndDirectory { file, nested } => {
+                ("dir", file.to_string(), nested.to_string())
+            }
+        })
+    }
+
+    #[test]
+    fn hashed_and_sorted_conflict_checks_agree() {
+        let cases: &[&[&str]] = &[
+            &["a", "a-b", "a.d/x", "ab/c", "a b"],
+            &["a", "a-b", "a/b"],
+            &["a/b", "a"],
+            &["x", "x"],
+            &["./x", "x"],
+            &["d//f", "d/f"],
+            &["a/b/c", "x", "a/b"],
+            &["A", "a/b"],
+            &["a/b", "A"],
+            &["Level.dat", "level.dat"],
+            &["\u{212a}", "k"],
+            &["\u{1c5}x", "\u{1c6}x"],
+            &["a/B/c", "a/b/c"],
+            &["a/b/c/d", "a/b/c/d/e", "a/b/c"],
+            &["only"],
+            &[],
+        ];
+        for fold in [false, true] {
+            for paths in cases {
+                let entries = entries_at(paths);
+                let hashed = find_path_conflict_hashed(&entries, fold).ok().unwrap();
+                let sorted = find_path_conflict_sorted(&entries, fold);
+                // Both report a conflict of the same kind, or neither does. Which pair
+                // is named may differ when several conflicts exist.
+                assert_eq!(
+                    describe(hashed).map(|d| d.0),
+                    describe(sorted).map(|d| d.0),
+                    "{paths:?} fold={fold}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entries_naming_the_output_directory_are_conflicts() {
+        for p in [".", "./", "./.", "//"] {
+            assert!(!conflict_free(&["b", p]), "{p:?}");
+            assert!(!conflict_free(&[p, "b"]), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn titlecase_letters_are_folded_for_case_collisions() {
+        // U+01C5 is a titlecase letter that lowercases to U+01C6.
+        let w = case_collision_warning(&entries_at(&["\u{1c5}x", "\u{1c6}x"]));
+        assert!(w.is_some());
+    }
+
+    #[test]
+    fn case_collision_warning_describes_file_and_directory_pairs_accurately() {
+        let w = case_collision_warning(&entries_at(&["A", "a/b"])).unwrap();
+        assert!(w.contains("'A'") && w.contains("'a/b'"));
+        assert!(!w.contains("differ only by letter case"), "{w}");
+        let w = case_collision_warning(&entries_at(&["a/b", "A"])).unwrap();
+        assert!(w.contains("'A'") && w.contains("'a/b'"));
     }
 
     #[test]
