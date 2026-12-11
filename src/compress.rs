@@ -15,7 +15,7 @@ use crate::format::header::{
     FORMAT_VERSION, HEADER_DISK_SIZE, Header, write_header, write_placeholder,
 };
 use crate::format::index::{IndexEntry, MAX_PATH_BYTES, write_index};
-use crate::part_file::PartFile;
+use crate::part_file::{PartFile, resolve_symlinks};
 use crate::preprocess::json::preprocess_json_from_bytes;
 use crate::preprocess::mca::preprocess_mca_from_bytes;
 use crate::preprocess::nbt::preprocess_nbt_from_bytes;
@@ -171,6 +171,12 @@ where
         return Err(SbkError::OutputIsDirectory(opts.output.clone()).into());
     }
 
+    // The archive replaces the file a symlinked output points to and the link
+    // stays in place. Everything below works on that final path: the `.part`
+    // file is created next to it and the walk skips it when it lies inside the
+    // world directory.
+    let output = resolve_symlinks(&opts.output)?;
+
     let now_ms = capture_now_ms();
     let codec: Box<dyn Codec> = codec::from_algorithm(opts.algorithm);
 
@@ -206,9 +212,8 @@ where
     // Resolve the output's final absolute path so a pre-existing archive inside
     // world_dir is never included in itself. The file may not exist yet, so
     // canonicalize its parent and re-join the file name.
-    let output_abs: Option<PathBuf> = opts.output.file_name().and_then(|name| {
-        let parent = opts
-            .output
+    let output_abs: Option<PathBuf> = output.file_name().and_then(|name| {
+        let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
@@ -265,6 +270,11 @@ where
                 continue;
             }
         };
+        // The world directory itself may be given as a symlink. It is walked
+        // like a directory, so it is neither a skipped entry nor a scanned file.
+        if entry.depth() == 0 && entry.file_type().is_symlink() && entry.path().is_dir() {
+            continue;
+        }
         if entry.file_type().is_symlink() {
             if !opts.quiet {
                 eprintln!(
@@ -397,7 +407,7 @@ where
     // renamed into place once the final header is written, so a mid-run failure
     // never destroys a pre-existing archive at the output path. Dropping
     // `part_file` on an error path deletes the partial file.
-    let (part_file, mut out) = PartFile::create(&opts.output)?;
+    let (part_file, mut out) = PartFile::create(&output)?;
 
     write_placeholder(&mut out)?;
     let mut current_offset: u64 = HEADER_DISK_SIZE as u64;
@@ -650,7 +660,7 @@ where
     // pre-existing file at the output path is untouched.
     out.flush()?;
     drop(out);
-    part_file.persist(&opts.output)?;
+    part_file.persist(&output)?;
 
     // === Print summary ===
     if !opts.quiet && !hide_bars {

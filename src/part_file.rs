@@ -4,7 +4,12 @@
 //! renamed into place only once it is complete, so a failed run never
 //! destroys a pre-existing file at the output path. The `.part` file lives in
 //! the output's directory so the rename stays on one filesystem.
+//!
+//! An output path that is a symlink is resolved first ([`resolve_symlinks`]),
+//! so the link stays in place and the file it points to is replaced, as a
+//! direct write through the link would.
 
+use anyhow::Context;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +53,34 @@ impl PartFile {
         }
         Ok(())
     }
+}
+
+/// Follow a chain of symlinks starting at `path` to the path it finally
+/// names, which may not exist yet (a dangling link). A relative link target
+/// is resolved against the directory containing the link, as the operating
+/// system does.
+pub(crate) fn resolve_symlinks(path: &Path) -> anyhow::Result<PathBuf> {
+    // Matches the Linux limit on symlinks followed while resolving one path.
+    const MAX_LINKS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current).with_context(|| {
+                    format!("failed to read symbolic link '{}'", current.display())
+                })?;
+                current = match current.parent() {
+                    Some(dir) => dir.join(target),
+                    None => target,
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "output '{}' has too many levels of symbolic links",
+        path.display()
+    ))
 }
 
 impl Drop for PartFile {

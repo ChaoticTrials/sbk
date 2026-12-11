@@ -14,7 +14,7 @@ use crate::format::header::read_header;
 use crate::format::index::{
     IndexEntry, check_file_checksum, read_index, validate_entries, validate_entry_path,
 };
-use crate::part_file::PartFile;
+use crate::part_file::{PartFile, resolve_symlinks};
 use crate::preprocess::{mca::reconstruct_mca_bytes, nbt::reconstruct_nbt_bytes};
 use crate::solid::extractor::slice_from_frames;
 
@@ -414,34 +414,6 @@ fn open_output(output: &Path) -> anyhow::Result<(Option<(PartFile, PathBuf)>, Fi
             Ok((Some((part_file, destination)), file))
         }
     }
-}
-
-/// Follow a chain of symlinks starting at `path` to the path it finally
-/// names, which may not exist yet (a dangling link). A relative link target
-/// is resolved against the directory containing the link, as the operating
-/// system does.
-fn resolve_symlinks(path: &Path) -> anyhow::Result<PathBuf> {
-    // Matches the Linux limit on symlinks followed while resolving one path.
-    const MAX_LINKS: usize = 40;
-    let mut current = path.to_path_buf();
-    for _ in 0..MAX_LINKS {
-        match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let target = std::fs::read_link(&current).with_context(|| {
-                    format!("failed to read symbolic link '{}'", current.display())
-                })?;
-                current = match current.parent() {
-                    Some(dir) => dir.join(target),
-                    None => target,
-                };
-            }
-            _ => return Ok(current),
-        }
-    }
-    Err(anyhow::anyhow!(
-        "output '{}' has too many levels of symbolic links",
-        path.display()
-    ))
 }
 
 /// Read (sequentially), checksum-verify, and decompress (in parallel) one

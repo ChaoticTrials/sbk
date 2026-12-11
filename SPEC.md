@@ -504,7 +504,8 @@ Stage 1 [single-threaded, metadata only]   — enumeration and filtering
   under its original name. A relative path longer than 65535 bytes does not fit the
   index's `path_len` field and is skipped with a warning as well. If the output path lies inside world_dir,
   it is skipped during enumeration so the archive never tries to include
-  itself.
+  itself. world_dir may itself be a symlink to a directory: it is walked like the
+  directory it names and is not counted as a skipped symlink.
   The walk is a single thread and never reads file contents. For each file:
     a. Reads mtime_ms from metadata.
     b. Calls accept(rel_path, mtime_ms, now_ms, max_age_ms, since_ms, &filter).
@@ -540,7 +541,7 @@ Stage 3 [single-threaded, I/O bound]   — finalize
   6. Compute and write header_checksum.
 ```
 
-**Atomic output:** compression writes to a temporary file in the output directory and atomically renames it to the final path only after the archive is complete. A failed or interrupted run never destroys an existing archive at the output path.
+**Atomic output:** compression writes to a temporary file in the output directory and atomically renames it to the final path only after the archive is complete. A failed or interrupted run never destroys an existing archive at the output path. If the output path is a symlink, the temporary file is created next to the link's final target (a dangling link creates it) and renamed onto it, so the link stays in place and the file it points to is replaced; the "output inside world_dir" check uses that final path.
 
 ### 7.2 Decompression / Extraction Thread Pipeline
 
