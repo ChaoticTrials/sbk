@@ -21,6 +21,41 @@ use crate::format::index::{
 use crate::preprocess::{json::reconstruct_json, mca::reconstruct_mca, nbt::reconstruct_nbt};
 use crate::solid::extractor::slice_from_frames;
 
+/// Converts milliseconds since the Unix epoch, which may be negative, to a
+/// `FileTime`. Floor division keeps the nanosecond part within 0..1_000_000_000
+/// for times before the epoch, as `FileTime::from_unix_time` requires.
+fn file_time_from_unix_ms(mtime_ms: i64) -> filetime::FileTime {
+    filetime::FileTime::from_unix_time(
+        mtime_ms.div_euclid(1000),
+        (mtime_ms.rem_euclid(1000) * 1_000_000) as u32,
+    )
+}
+
+/// Applies the archived modification time to an extracted file. A timestamp the
+/// platform cannot represent (a hostile or foreign archive can store any `i64`)
+/// is reported and skipped: the file contents are already verified and written,
+/// and failing here would drop every file that has not been extracted yet. Other
+/// failures, such as a permission error, still abort the extraction.
+fn restore_mtime(path: &Path, mtime_ms: i64) -> anyhow::Result<()> {
+    match filetime::set_file_mtime(path, file_time_from_unix_ms(mtime_ms)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            eprintln!(
+                "Warning: could not restore the modification time of {} ({} ms is out of range for this system)",
+                path.display(),
+                mtime_ms
+            );
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to set the modification time of '{}'",
+                path.display()
+            )
+        }),
+    }
+}
+
 pub fn extract(
     archive: &Path,
     patterns: &[String],
@@ -188,11 +223,7 @@ where
             Group::Json => reconstruct_json(&preprocessed, &out_path)?,
             Group::Raw => std::fs::write(&out_path, &preprocessed)?,
         }
-        let ft = filetime::FileTime::from_unix_time(
-            entry.mtime_ms / 1000,
-            ((entry.mtime_ms % 1000) * 1_000_000) as u32,
-        );
-        filetime::set_file_mtime(&out_path, ft)?;
+        restore_mtime(&out_path, entry.mtime_ms)?;
         bar_write.inc(1);
         let n = completed.fetch_add(1, Ordering::Relaxed) + 1;
         if !on_progress("write", n, total_files) {
@@ -332,4 +363,39 @@ where
     bar_write.finish();
 
     Ok(matched.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_time_uses_floor_semantics_before_the_epoch() {
+        let ft = file_time_from_unix_ms(-1500);
+        assert_eq!((ft.unix_seconds(), ft.nanoseconds()), (-2, 500_000_000));
+        let ft = file_time_from_unix_ms(-1);
+        assert_eq!((ft.unix_seconds(), ft.nanoseconds()), (-1, 999_000_000));
+        let ft = file_time_from_unix_ms(-2000);
+        assert_eq!((ft.unix_seconds(), ft.nanoseconds()), (-2, 0));
+        let ft = file_time_from_unix_ms(1_250);
+        assert_eq!((ft.unix_seconds(), ft.nanoseconds()), (1, 250_000_000));
+    }
+
+    #[test]
+    fn file_time_handles_the_extreme_stored_values_without_overflow() {
+        for ms in [i64::MIN, i64::MAX] {
+            let ft = file_time_from_unix_ms(ms);
+            assert!(ft.nanoseconds() < 1_000_000_000);
+        }
+    }
+
+    #[test]
+    fn extreme_stored_mtimes_never_fail_the_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("f.txt");
+        std::fs::write(&f, b"x").unwrap();
+        for ms in [i64::MIN, i64::MAX] {
+            restore_mtime(&f, ms).unwrap();
+        }
+    }
 }
