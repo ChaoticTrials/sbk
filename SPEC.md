@@ -486,11 +486,13 @@ The index contains only files that passed all compression filters. Excluded file
 ```
 Stage 1 [parallel, per file]   — enumeration, filtering, preprocessing
   walkdir produces (absolute_path, relative_path, metadata) for every file.
-  Entries are counted in three separate classes, so the archive never has a
+  Entries are counted in separate classes, so the archive never has a
   silent gap: files rejected by a filter (and the output archive itself) are
   an intentional selection; symlinks and names containing a backslash or
-  bytes that are not valid UTF-8 are unsupported and skipped with a warning; walkdir errors, metadata errors and
-  read errors on files that passed the filters are failures (see below). Relative paths are built by joining path
+  bytes that are not valid UTF-8 are unsupported and skipped with a warning;
+  files deleted or renamed between enumeration and read are vanished and
+  skipped with a warning; walkdir errors, metadata errors and read errors on
+  files that passed the filters are failures (see 9.2). Relative paths are built by joining path
   components with `/` (never by rewriting backslashes, which are ordinary
   file-name characters on Unix); a file whose relative path still contains a
   backslash cannot be stored faithfully and is skipped with a warning, like a
@@ -719,6 +721,13 @@ When symlinks or names that cannot be stored (containing a backslash or bytes th
 ```
 Scanned 1,402 files → included 1,245  (153 skipped by filters, 2 unsupported (symlinks, names with backslashes or invalid UTF-8))
 ```
+
+When files were deleted or renamed after enumeration and before they could be read (for example temporary save files of a running server), they are omitted from the archive, each with a warning on stderr (unless `--quiet`), and counted separately:
+```
+Scanned 1,402 files → included 1,246  (155 skipped by filters, 1 vanished (deleted or renamed before they could be read))
+```
+
+A file has vanished only when its metadata lookup or its read fails with "not found" (`ENOENT`, `io::ErrorKind::NotFound`); this includes the second read of a file that is stored RAW after its preprocessing failed. A vanished file does not fail the run. A directory below the world directory that disappears while it is being walked is skipped with the same warning; it is not a file, so it adds nothing to the counts. The world directory itself is never treated as vanished. Every other error, including permission errors and a path whose parent was replaced by a file (`ENOTDIR`), is a failure as described next.
 
 Files that passed the filters but could not be archived (a directory that cannot be walked, metadata that cannot be read, a file that cannot be read) are not part of this summary: they fail the run. A walk or metadata error is not a failure when an `--exclude` pattern already rejects the entry (for a directory that cannot be listed, a pattern that matches `<dir>/`, such as `dir/**`). Every other such failure is collected, the `.part` file is discarded before the frame directory is written, an existing archive at the output path is left untouched, and `sbk` exits with status 1 after printing the error (also with `--quiet`) with the number of affected files and up to 20 of their paths and reasons.
 

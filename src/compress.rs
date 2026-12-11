@@ -39,9 +39,51 @@ enum PreprocessOutcome {
     },
     /// Preprocessing failed; the file must be stored verbatim in the RAW group.
     Deferred,
+    /// File no longer exists: it was deleted or renamed after enumeration.
+    /// It is omitted from the archive with a warning; the run continues.
+    Vanished,
     /// File could not be read; the run fails instead of publishing an
     /// archive that silently lacks it.
     Unreadable { reason: String },
+}
+
+/// True when `err` means the entry no longer exists because it was deleted or
+/// renamed after it was enumerated, as a running server does with temporary
+/// save files. Such an entry was not part of the world at the time it would
+/// have been read, so it is omitted instead of failing the run. Only
+/// `NotFound` qualifies; permission and every other I/O error still fail.
+fn is_vanished(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+}
+
+fn warn_vanished(quiet: bool, path: &str) {
+    if !quiet {
+        eprintln!("Warning: skipping {path} (it was deleted or renamed before it could be read)");
+    }
+}
+
+/// The post-compression summary line (see SPEC 9.2).
+fn summary_line(
+    total_scanned: u64,
+    included: u64,
+    filtered_out: u64,
+    unsupported: u64,
+    vanished: u64,
+) -> String {
+    let mut extra = String::new();
+    if unsupported > 0 {
+        extra.push_str(&format!(
+            ", {unsupported} unsupported (symlinks, names with backslashes or invalid UTF-8)"
+        ));
+    }
+    if vanished > 0 {
+        extra.push_str(&format!(
+            ", {vanished} vanished (deleted or renamed before they could be read)"
+        ));
+    }
+    format!(
+        "Scanned {total_scanned} files → included {included}  ({filtered_out} skipped by filters{extra})"
+    )
 }
 
 /// Longest list of failed paths quoted in the error message.
@@ -102,7 +144,8 @@ pub fn compress(world_dir: &Path, opts: &CompressOptions) -> anyhow::Result<()> 
 }
 
 /// Compression with a progress callback for GUI use.
-/// `on_progress(completed, total, current_path)` is called after each file is processed.
+/// `on_progress(completed, total, current_path)` is called after each file is processed,
+/// including a file omitted because it vanished before it could be read.
 pub fn compress_with_progress<F>(
     world_dir: &Path,
     opts: &CompressOptions,
@@ -149,6 +192,8 @@ where
     // Entries sbk cannot represent (symlinks, names containing a backslash or
     // bytes that are not valid UTF-8).
     let mut unsupported = 0u64;
+    // Files that were deleted or renamed between enumeration and read.
+    let mut vanished = 0u64;
     // Files that passed the filters but could not be read or walked. Any entry
     // here fails the run, because the archive would silently lack them.
     let mut failures: Vec<FailedFile> = Vec::new();
@@ -188,6 +233,18 @@ where
                 if let Some(rel) = &rel
                     && excluded_by_pattern(&opts.patterns, &format!("{rel}/"))
                 {
+                    continue;
+                }
+                // An entry below the world directory that disappeared while
+                // its parent was being listed (usually a directory removed by
+                // a running server). It is not a file, so it adds nothing to
+                // the file totals. The world directory itself (depth 0) is
+                // never treated this way: a missing world fails the run.
+                if e.depth() > 0
+                    && let Some(rel) = &rel
+                    && e.io_error().is_some_and(is_vanished)
+                {
+                    warn_vanished(opts.quiet, rel);
                     continue;
                 }
                 let path = rel.unwrap_or_else(|| {
@@ -275,6 +332,11 @@ where
             Err(e) => {
                 if excluded_by_pattern(&opts.patterns, &rel) {
                     filtered_out += 1;
+                    continue;
+                }
+                if e.io_error().is_some_and(is_vanished) {
+                    warn_vanished(opts.quiet, &rel);
+                    vanished += 1;
                     continue;
                 }
                 let reason = e
@@ -393,8 +455,11 @@ where
             let results: Vec<PreprocessOutcome> = chunk
                 .par_iter()
                 .map(|fi| {
+                    // A file deferred to RAW is read again here, so it can
+                    // also vanish between its two reads.
                     let file_bytes = match std::fs::read(&fi.abs_path) {
                         Ok(b) => b,
+                        Err(e) if is_vanished(&e) => return PreprocessOutcome::Vanished,
                         Err(e) => {
                             return PreprocessOutcome::Unreadable {
                                 reason: e.to_string(),
@@ -458,6 +523,16 @@ where
                         // Re-queued into the RAW group; progress is counted
                         // when the file is actually drained there.
                         deferred_raw.push(fi.clone());
+                        continue;
+                    }
+                    PreprocessOutcome::Vanished => {
+                        // Drained in sorted order, so warnings are deterministic.
+                        // The file counts as processed so progress reaches the total.
+                        warn_vanished(quiet, &fi.rel_path);
+                        vanished += 1;
+                        bar_pre.inc(1);
+                        files_done += 1;
+                        on_file_preprocessed(files_done, total_included as usize, &fi.rel_path);
                         continue;
                     }
                     PreprocessOutcome::Unreadable { reason } => {
@@ -594,17 +669,15 @@ where
 
     // === Print summary ===
     if !opts.quiet && !hide_bars {
-        let unsupported_note = if unsupported > 0 {
-            format!(
-                ", {} unsupported (symlinks, names with backslashes or invalid UTF-8)",
-                unsupported
-            )
-        } else {
-            String::new()
-        };
         println!(
-            "Scanned {} files → included {}  ({} skipped by filters{})",
-            total_scanned, actual_file_count, filtered_out, unsupported_note
+            "{}",
+            summary_line(
+                total_scanned,
+                actual_file_count,
+                filtered_out,
+                unsupported,
+                vanished
+            )
         );
         if let Some(age) = opts.max_age {
             let cutoff = now_ms - age as i64;
@@ -651,4 +724,36 @@ fn flush_frame_batch(
 
     batch.clear();
     Ok(current_offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_line_omits_classes_with_no_entries() {
+        assert_eq!(
+            summary_line(10, 8, 2, 0, 0),
+            "Scanned 10 files → included 8  (2 skipped by filters)"
+        );
+    }
+
+    #[test]
+    fn summary_line_reports_vanished_files_separately() {
+        assert_eq!(
+            summary_line(10, 6, 1, 2, 1),
+            "Scanned 10 files → included 6  (1 skipped by filters, 2 unsupported \
+             (symlinks, names with backslashes or invalid UTF-8), 1 vanished (deleted or renamed before \
+             they could be read))"
+        );
+    }
+
+    #[test]
+    fn only_not_found_counts_as_vanished() {
+        use std::io::{Error, ErrorKind};
+        assert!(is_vanished(&Error::from(ErrorKind::NotFound)));
+        assert!(!is_vanished(&Error::from(ErrorKind::PermissionDenied)));
+        assert!(!is_vanished(&Error::from(ErrorKind::NotADirectory)));
+        assert!(!is_vanished(&Error::from(ErrorKind::InvalidData)));
+    }
 }
