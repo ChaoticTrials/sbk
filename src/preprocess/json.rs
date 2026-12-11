@@ -14,7 +14,48 @@ pub fn preprocess_json_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
     // caller then stores the file verbatim (RAW group).
     reject_duplicate_keys(bytes)?;
     let v: serde_json::Value = serde_json::from_slice(bytes)?;
-    Ok(serde_json::to_vec(&v)?)
+    let minified = serde_json::to_vec(&v)?;
+    // `serde_json` still normalizes some number spellings (`-0` becomes `0`,
+    // `1E5` becomes `1e+5`). Readers may interpret those differently, so a file
+    // whose numbers would change is stored verbatim (RAW group) instead.
+    if !number_literals(bytes).eq(number_literals(&minified)) {
+        anyhow::bail!("minifying would rewrite the text of a numeric literal");
+    }
+    Ok(minified)
+}
+
+/// Yields the text of every numeric literal outside string values, in document order.
+///
+/// Only meant for input that already parsed as JSON: outside strings, a number
+/// is the only token that starts with `-` or a digit, and it ends at the first
+/// byte that cannot be part of a JSON number (RFC 8259, section 6).
+fn number_literals(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'"' => {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'"' {
+                        // An escape consumes the next byte, so `\"` never ends the string.
+                        pos += if bytes[pos] == b'\\' { 2 } else { 1 };
+                    }
+                    pos += 1;
+                }
+                b'-' | b'0'..=b'9' => {
+                    let start = pos;
+                    while pos < bytes.len()
+                        && matches!(bytes[pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                    {
+                        pos += 1;
+                    }
+                    return Some(&bytes[start..pos]);
+                }
+                _ => pos += 1,
+            }
+        }
+        None
+    })
 }
 
 /// Walk the JSON document once and fail if any object contains the same key twice.
@@ -124,14 +165,44 @@ mod tests {
     #[test]
     fn preserves_number_text() {
         // Digits must survive exactly, including values beyond f64 precision.
-        // (Note: serde_json normalizes an unsigned exponent, e.g. 1e5 -> 1e+5,
-        // but never alters the digits themselves.)
         let input = b"{\"a\": 0.30000000000000004, \"b\": 3.141592653589793238462643383279, \"c\": 123456789012345678901234567890}";
         let result = preprocess_json_from_bytes(input).unwrap();
         assert_eq!(
             result,
             b"{\"a\":0.30000000000000004,\"b\":3.141592653589793238462643383279,\"c\":123456789012345678901234567890}"
         );
+    }
+
+    #[test]
+    fn negative_zero_is_rejected_so_the_sign_survives() {
+        assert!(preprocess_json_from_bytes(b"[-0]").is_err());
+        assert!(preprocess_json_from_bytes(b"{\"a\": -0}").is_err());
+    }
+
+    #[test]
+    fn rewritten_exponents_are_rejected() {
+        assert!(preprocess_json_from_bytes(b"[1E5]").is_err());
+        assert!(preprocess_json_from_bytes(b"[1e5]").is_err());
+        assert!(preprocess_json_from_bytes(b"[-3e2]").is_err());
+        assert!(preprocess_json_from_bytes(b"[2.5E-3]").is_err());
+    }
+
+    #[test]
+    fn number_forms_kept_verbatim_by_serde_json_are_accepted() {
+        let result = preprocess_json_from_bytes(
+            b"[ -0.0, 1.50, 4.9e-325, 1e+5, 0.0, -12, 123456789012345678901234567890 ]",
+        )
+        .unwrap();
+        assert_eq!(
+            result,
+            b"[-0.0,1.50,4.9e-325,1e+5,0.0,-12,123456789012345678901234567890]"
+        );
+    }
+
+    #[test]
+    fn number_like_text_in_strings_is_not_checked() {
+        let result = preprocess_json_from_bytes(b"{\"k-0\": \"1E5 \\\" -0\", \"n\": 1}").unwrap();
+        assert_eq!(result, b"{\"k-0\":\"1E5 \\\" -0\",\"n\":1}");
     }
 
     #[test]
