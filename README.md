@@ -6,24 +6,23 @@ A format-aware archiver for Minecraft worlds. `sbk` understands Minecraft's inte
 
 Generic archivers treat world files as opaque blobs. `sbk` doesn't:
 
-- **MCA region files** — strips per-chunk zlib/zstd compression, reorders chunks along a Hilbert curve for better spatial locality, then feeds the raw NBT stream into the compressor
+- **MCA region files** — strips per-chunk gzip, zlib, or LZ4 compression, reorders chunks along a Hilbert curve for better spatial locality, then feeds the raw NBT stream into the compressor
 - **NBT files** (`.dat`, `.dat_old`) — strips the outer gzip wrapper, stores raw NBT
 - **JSON files** — minifies before compression
 - All files are grouped by type and compressed together as solid archives (LZMA2 or Zstd), maximizing cross-file redundancy
 
-The result: roughly **40–55% of original size** vs. **70–77%** for zip/7z on typical Minecraft worlds.
+The result: roughly **40–46% of original size** at `-l 9` vs. **68–74%** for zip/7z on the benchmark worlds below.
 
 ## Benchmarks
 
-Tested on Minecraft 1.21.1 worlds, AMD Ryzen 7 7800X3D, 16 threads:
+Tested on Minecraft 26.1 worlds, AMD Ryzen 7 7800X3D, 8 threads. Sizes are the compressed size as a percentage of the original:
 
-| World size | sbk -l 9 | 7z -mx=9 | zip -9 |
-|-----------:|---------:|---------:|-------:|
-|    12.7 MB |    20.1% |    44.2% |  51.4% |
-|   129.3 MB |    39.1% |    68.5% |  72.9% |
-|   493.3 MB |    43.6% |    73.0% |  76.2% |
-|    1.02 GB |    44.7% |    74.1% |  77.0% |
-|    1.78 GB |    41.9% |    72.5% |  77.4% |
+| World size | sbk -l 3 (default) | sbk -l 9 |    7z |   zip |
+|-----------:|-------------------:|---------:|------:|------:|
+|   115.3 MB |              46.6% |    40.4% | 67.8% | 68.7% |
+|   955.0 MB |              52.3% |    45.6% | 73.7% | 74.1% |
+
+`sbk` uses LZMA2 here; `7z` and `zip` ran at their default levels.
 
 See [BENCHMARK.md](BENCHMARK.md) for full results, including compression and decompression times.
 
@@ -61,18 +60,18 @@ cargo build --release
 sbk compress <world_dir> [OPTIONS]
 ```
 
-| Option                   | Default           | Description                                             |
-|--------------------------|-------------------|---------------------------------------------------------|
-| `-o, --output <FILE>`    | `<world_dir>.sbk` | Output archive path                                     |
-| `-t, --threads <N>`      | logical CPU count | Worker threads                                          |
-| `-l, --level <1–9>`      | `9`               | Compression level                                       |
-| `-a, --algorithm <ALG>`  | `lzma2`           | Compression algorithm: `lzma2` or `zstd`                |
-| `--max-age <MS>`         | —                 | Skip files not modified in the last N ms                |
-| `--since <TIMESTAMP>`    | —                 | Skip files with mtime below Unix timestamp (ms)         |
-| `--exclude <PATTERN>…`   | —                 | Exclude files matching glob patterns (repeatable)       |
-| `--include <PATTERN>…`   | —                 | Include ONLY files matching glob patterns (repeatable)  |
-| `--include-session-lock` | off               | Include `session.lock` (excluded by default)            |
-| `-q, --quiet`            | off               | Suppress progress bars, summary, and non-fatal warnings (errors are still printed) |
+| Option                   | Default                       | Description                                                                        |
+|--------------------------|-------------------------------|------------------------------------------------------------------------------------|
+| `-o, --output <FILE>`    | `<world_dir>.sbk`             | Output archive path                                                                |
+| `-t, --threads <N>`      | half the logical CPUs (min 1) | Worker threads                                                                     |
+| `-l, --level <1–9>`      | `3`                           | Compression level                                                                  |
+| `-a, --algorithm <ALG>`  | `lzma2`                       | Compression algorithm: `lzma2` or `zstd`                                           |
+| `--max-age <MS>`         | —                             | Skip files not modified in the last N ms                                           |
+| `--since <TIMESTAMP>`    | —                             | Skip files with mtime below Unix timestamp (ms)                                    |
+| `--exclude <PATTERN>…`   | —                             | Exclude files matching glob patterns (repeatable)                                  |
+| `--include <PATTERN>…`   | —                             | Include ONLY files matching glob patterns (repeatable)                             |
+| `--include-session-lock` | off                           | Include `session.lock` (excluded by default)                                       |
+| `-q, --quiet`            | off                           | Suppress progress bars, summary, and non-fatal warnings (errors are still printed) |
 
 `--exclude` and `--include` are mutually exclusive.
 
@@ -147,7 +146,7 @@ sbk convert world.tar.xz --algorithm zstd
 |---------------------------|-----------------------------------|--------------------------------------------------|
 | `--to <format>`           | auto (sbk when input is not .sbk) | Target format: `zip`, `tar.gz`, `tar.xz`, `sbk`  |
 | `-o, --output <FILE>`     | `<archive_stem>.<ext>`            | Output file path                                 |
-| `-t, --threads <N>`       | logical CPU count                 | Worker threads                                   |
+| `-t, --threads <N>`       | half the logical CPUs (min 1)     | Worker threads                                   |
 | `-l, --level <1–9>`       | `6`                               | Compression level for the output format          |
 | `-a, --algorithm <ALGO>`  | `lzma2`                           | Algorithm for output SBK: `lzma2` or `zstd`      |
 
@@ -159,7 +158,7 @@ When converting SBK → other formats, files are reconstructed in memory and str
 sbk verify <file.sbk>
 ```
 
-Checks the xxHash32 checksums of the header, the index and all frames. It then decompresses the RAW group (files stored verbatim) and checks each of those files against its stored checksum. MCA, NBT and JSON files are restored in an equivalent but not byte-identical form, so they are covered by the frame checksums only.
+Checks the xxHash32 checksums of the header, the index and all frames. It then decompresses the RAW group (files stored verbatim) and checks each of those files against its stored checksum. MCA, NBT and JSON files are restored in an equivalent but not byte-identical form, so each is checked against the checksum of its preprocessed stream instead. Archives written before this checksum existed (format version 1) cover those files by the frame checksums only.
 
 ## SBK format
 
