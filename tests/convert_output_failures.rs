@@ -119,7 +119,15 @@ fn complete_output_size(archive: &Path, format: &str, dir: &Path) -> u64 {
 fn assert_convert_fails_when_last_byte_cannot_be_written(format: &str) {
     let (tmp, archive) = archive_with_incompressible_files();
     let full_size = complete_output_size(&archive, format, tmp.path());
-    let output = tmp.path().join(format!("truncated.{format}"));
+    let output_name = format!("truncated.{format}");
+    let output = tmp.path().join(&output_name);
+    let previous = b"previous archive that a failed conversion must keep";
+    fs::write(&output, previous).unwrap();
+    let mut files_before: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    files_before.sort();
 
     let out = convert_with_file_size_limit(&archive, format, &output, full_size - 1);
 
@@ -140,6 +148,20 @@ fn assert_convert_fails_when_last_byte_cannot_be_written(format: &str) {
     assert!(
         stderr.contains("os error") && stderr.contains(output.to_str().unwrap()),
         "a failed convert to {format} must name the output and the I/O cause: {stderr:?}"
+    );
+    assert_eq!(
+        fs::read(&output).unwrap(),
+        previous,
+        "a failed convert to {format} must leave the existing output untouched"
+    );
+    let mut files_after: Vec<_> = fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    files_after.sort();
+    assert_eq!(
+        files_after, files_before,
+        "a failed convert to {format} must not leave a temporary file behind"
     );
 }
 

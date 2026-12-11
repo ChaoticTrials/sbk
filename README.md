@@ -151,7 +151,7 @@ sbk convert world.tar.xz --algorithm zstd
 | `-l, --level <1–9>`       | `6`                               | Compression level for the output format          |
 | `-a, --algorithm <ALGO>`  | `lzma2`                           | Algorithm for output SBK: `lzma2` or `zstd`      |
 
-When converting SBK → other formats, files are reconstructed in memory and streamed into the output archive with no temporary directory. When converting other formats → SBK, the input archive is extracted to a temporary directory and then compressed with the same pipeline as `sbk compress`.
+When converting SBK → other formats, files are reconstructed in memory and streamed into the output archive with no temporary directory. The archive is written to `<output>.part` and renamed into place once complete, so a failed conversion never replaces an existing file at the output path. If the output is a symlink, the file it points to is replaced and the link is kept. An output that is not a regular file, such as `/dev/null` or a pipe, is written to directly. When converting other formats → SBK, the input archive is extracted to a temporary directory and then compressed with the same pipeline as `sbk compress`.
 
 ### Verify integrity
 

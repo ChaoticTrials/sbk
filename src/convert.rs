@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
@@ -14,6 +14,7 @@ use crate::format::header::read_header;
 use crate::format::index::{
     IndexEntry, check_file_checksum, read_index, validate_entries, validate_entry_path,
 };
+use crate::part_file::PartFile;
 use crate::preprocess::{mca::reconstruct_mca_bytes, nbt::reconstruct_nbt_bytes};
 use crate::solid::extractor::slice_from_frames;
 
@@ -174,6 +175,12 @@ pub fn reconstruct_bytes(
 
 /// Convert an SBK archive to a standard archive format.
 ///
+/// The output is written to a `.part` file next to `output` and renamed into
+/// place only once it is complete, so a failed conversion leaves an existing
+/// file at `output` untouched and no partial output behind. An existing
+/// output that is not a regular file (such as `/dev/null` or a FIFO) cannot
+/// be replaced atomically and is written to directly.
+///
 /// Returns the number of files written into the output archive.
 pub fn convert_from_sbk(
     archive: &Path,
@@ -182,6 +189,12 @@ pub fn convert_from_sbk(
     threads: usize,
     level: u32,
 ) -> anyhow::Result<u64> {
+    if format == ConvertFormat::Sbk {
+        return Err(anyhow::anyhow!(
+            "cannot convert SBK to SBK: use a different --to format"
+        ));
+    }
+
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global()
@@ -249,8 +262,9 @@ pub fn convert_from_sbk(
     let mut needed_frames: Vec<(u8, u32)> = needed_set.into_iter().collect();
     needed_frames.sort_unstable();
 
-    let out = File::create(output)
-        .with_context(|| format!("failed to create output '{}'", output.display()))?;
+    // Declared before `sink` so that on an error path the sink, and with it
+    // the output file handle, is dropped before the `.part` file is deleted.
+    let (part_file, out) = open_output(output)?;
     let mut sink: Box<dyn EntrySink> = match format {
         ConvertFormat::Zip => Box::new(ZipSink {
             writer: zip::ZipWriter::new(out),
@@ -336,8 +350,63 @@ pub fn convert_from_sbk(
             output.display()
         )
     })?;
+    if let Some((part_file, destination)) = part_file {
+        part_file.persist(&destination)?;
+    }
 
     Ok(sorted_entries.len() as u64)
+}
+
+/// Open the file the converted archive is written to.
+///
+/// A new output, or an existing regular file, is written to a `.part` file.
+/// It is returned with the path it must be renamed to once the archive is
+/// complete. When `output` is a symlink, that path is the link's final target,
+/// so the link stays in place and the file it points to is replaced, as a
+/// direct write through the link would. An existing output that is not a
+/// regular file is opened directly: a device or FIFO cannot be replaced by a
+/// rename, and an existing directory fails here, before any work is done.
+fn open_output(output: &Path) -> anyhow::Result<(Option<(PartFile, PathBuf)>, File)> {
+    match std::fs::metadata(output) {
+        Ok(meta) if !meta.is_file() => {
+            let file = File::create(output)
+                .with_context(|| format!("failed to create output '{}'", output.display()))?;
+            Ok((None, file))
+        }
+        _ => {
+            let destination = resolve_symlinks(output)?;
+            let (part_file, file) = PartFile::create(&destination)?;
+            Ok((Some((part_file, destination)), file))
+        }
+    }
+}
+
+/// Follow a chain of symlinks starting at `path` to the path it finally
+/// names, which may not exist yet (a dangling link). A relative link target
+/// is resolved against the directory containing the link, as the operating
+/// system does.
+fn resolve_symlinks(path: &Path) -> anyhow::Result<PathBuf> {
+    // Matches the Linux limit on symlinks followed while resolving one path.
+    const MAX_LINKS: usize = 40;
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current).with_context(|| {
+                    format!("failed to read symbolic link '{}'", current.display())
+                })?;
+                current = match current.parent() {
+                    Some(dir) => dir.join(target),
+                    None => target,
+                };
+            }
+            _ => return Ok(current),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "output '{}' has too many levels of symbolic links",
+        path.display()
+    ))
 }
 
 /// Read (sequentially), checksum-verify, and decompress (in parallel) one

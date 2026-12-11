@@ -11,6 +11,7 @@ pub mod filter;
 pub mod format;
 pub mod hilbert;
 pub mod info;
+mod part_file;
 pub mod preprocess;
 pub mod solid;
 pub mod tree;

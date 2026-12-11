@@ -15,6 +15,7 @@ use crate::format::header::{
     FORMAT_VERSION, HEADER_DISK_SIZE, Header, write_header, write_placeholder,
 };
 use crate::format::index::{IndexEntry, write_index};
+use crate::part_file::PartFile;
 use crate::preprocess::json::preprocess_json_from_bytes;
 use crate::preprocess::mca::preprocess_mca_from_bytes;
 use crate::preprocess::nbt::preprocess_nbt_from_bytes;
@@ -123,20 +124,6 @@ fn files_not_archived_error(mut failures: Vec<FailedFile>) -> SbkError {
         ));
     }
     SbkError::FilesNotArchived { count, details }
-}
-
-/// Deletes the in-progress `.part` file on drop unless it was renamed into
-/// place (signalled by setting `path` to `None`).
-struct PartFileGuard {
-    path: Option<PathBuf>,
-}
-
-impl Drop for PartFileGuard {
-    fn drop(&mut self) {
-        if let Some(p) = &self.path {
-            let _ = std::fs::remove_file(p);
-        }
-    }
 }
 
 pub fn compress(world_dir: &Path, opts: &CompressOptions) -> anyhow::Result<()> {
@@ -392,26 +379,9 @@ where
     //
     // The archive is written to a `.part` file next to the output and only
     // renamed into place once the final header is written, so a mid-run failure
-    // never destroys a pre-existing archive at the output path. A plain file
-    // (not NamedTempFile) is used so permissions follow the umask instead of
-    // the 0600 that temp files get. The guard deletes the partial file on error.
-    let part_path = {
-        let mut name = opts
-            .output
-            .file_name()
-            .ok_or_else(|| anyhow::anyhow!("output path has no file name"))?
-            .to_os_string();
-        name.push(".part");
-        opts.output.with_file_name(name)
-    };
-    let mut part_guard = PartFileGuard {
-        path: Some(part_path.clone()),
-    };
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&part_path)?;
+    // never destroys a pre-existing archive at the output path. Dropping
+    // `part_file` on an error path deletes the partial file.
+    let (part_file, mut out) = PartFile::create(&opts.output)?;
 
     write_placeholder(&mut out)?;
     let mut current_offset: u64 = HEADER_DISK_SIZE as u64;
@@ -664,8 +634,7 @@ where
     // pre-existing file at the output path is untouched.
     out.flush()?;
     drop(out);
-    std::fs::rename(&part_path, &opts.output)?;
-    part_guard.path = None; // renamed away; nothing to clean up
+    part_file.persist(&opts.output)?;
 
     // === Print summary ===
     if !opts.quiet && !hide_bars {

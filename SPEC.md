@@ -688,6 +688,12 @@ NOTES:
     The output is finished completely (zip central directory, or tar end blocks plus the
     final gzip/xz block and trailer) and synced to disk before success is reported; a write
     error at any point, including the last byte, makes the command exit non-zero.
+    The output is written to "<output>.part" in the output's directory and renamed into place
+    only after it is complete and synced, so a failed conversion (corrupt frame, checksum
+    mismatch, write error) leaves an existing file at the output path untouched and removes the
+    partial file. If the output is a symlink, the .part file is created next to the link's final
+    target and renamed onto it, so the link stays in place. An existing output that is not a
+    regular file (/dev/null, a FIFO) cannot be replaced atomically and is written to directly.
     other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress,
     so entries it cannot store (symlinks, names containing a backslash or bytes that are not
     valid UTF-8) are skipped with a warning.
