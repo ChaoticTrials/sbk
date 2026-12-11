@@ -327,13 +327,10 @@ pub fn find_patterns<'a>(
         .iter()
         .map(|s| {
             glob::Pattern::new(s).map_err(|e| {
-                anyhow::anyhow!(
-                    "{}",
-                    SbkError::InvalidPattern {
-                        pattern: s.clone(),
-                        source: e,
-                    }
-                )
+                anyhow::Error::from(SbkError::InvalidPattern {
+                    pattern: s.clone(),
+                    source: e,
+                })
             })
         })
         .collect::<anyhow::Result<_>>()?;

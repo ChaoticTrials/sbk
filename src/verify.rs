@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -40,7 +41,8 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
         .build_global()
         .ok();
 
-    let mut f = File::open(archive)?;
+    let mut f =
+        File::open(archive).with_context(|| format!("failed to open '{}'", archive.display()))?;
     let header = read_header(&mut f)?;
     let codec = codec::from_algorithm(header.algorithm);
 

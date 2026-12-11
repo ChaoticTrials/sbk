@@ -11,7 +11,7 @@ use sbk::format::header::Algorithm;
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("error: {}", e);
+        eprintln!("error: {:#}", e);
         process::exit(1);
     }
 }

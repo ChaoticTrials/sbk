@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::fs::File;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -10,7 +11,8 @@ use crate::format::header::read_header;
 use crate::format::index::{read_index, validate_entries};
 
 pub fn info(archive: &Path, list: bool) -> anyhow::Result<()> {
-    let mut f = File::open(archive)?;
+    let mut f =
+        File::open(archive).with_context(|| format!("failed to open '{}'", archive.display()))?;
     let header = read_header(&mut f)?;
     let codec = codec::from_algorithm(header.algorithm);
 

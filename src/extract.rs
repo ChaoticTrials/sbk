@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -62,7 +63,8 @@ where
         .ok();
 
     // Stage 1: read header, frame dir, index
-    let mut f = File::open(archive)?;
+    let mut f =
+        File::open(archive).with_context(|| format!("failed to open '{}'", archive.display()))?;
     let header = read_header(&mut f)?;
     let codec = codec::from_algorithm(header.algorithm);
     let decode_label = match header.algorithm {

@@ -20,7 +20,7 @@ pub enum SbkError {
     InvalidMcap(&'static str),
     #[error("No files matched pattern '{0}'")]
     NoMatch(String),
-    #[error("Invalid glob pattern '{pattern}': {source}")]
+    #[error("Invalid glob pattern '{pattern}'")]
     InvalidPattern {
         pattern: String,
         source: glob::PatternError,
@@ -45,6 +45,6 @@ pub enum SbkError {
         .0.join("world.sbk").display()
     )]
     OutputIsDirectory(std::path::PathBuf),
-    #[error("I/O error: {0}")]
+    #[error("I/O error")]
     Io(#[from] std::io::Error),
 }
