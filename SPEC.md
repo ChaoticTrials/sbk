@@ -680,6 +680,9 @@ NOTES:
   sbk convert detects the input format from the file extension (.sbk, .zip, .tar.gz, .tar.xz).
     SBK → other: streams entries in stream order (group, then stream offset) with a bounded
     frame cache, so output archive member order may differ from path order.
+    The output is finished completely (zip central directory, or tar end blocks plus the
+    final gzip/xz block and trailer) and synced to disk before success is reported; a write
+    error at any point, including the last byte, makes the command exit non-zero.
     other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress.
     zip → SBK preserves each zip entry's mtime, and rejects zip entries whose names would
     escape the extraction directory (zip-slip guard).

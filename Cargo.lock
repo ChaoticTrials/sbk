@@ -741,6 +741,7 @@ dependencies = [
  "flate2",
  "glob",
  "indicatif",
+ "libc",
  "lz4_flex",
  "rayon",
  "serde",

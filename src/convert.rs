@@ -324,7 +324,14 @@ pub fn convert_from_sbk(
         }
     }
 
-    sink.finish()?;
+    // The cause is part of the message itself, so it is shown even where only
+    // the outermost error is printed.
+    sink.finish().map_err(|e| {
+        anyhow::anyhow!(
+            "failed to finish writing output '{}': {e:#}",
+            output.display()
+        )
+    })?;
 
     Ok(sorted_entries.len() as u64)
 }
@@ -413,16 +420,36 @@ impl EntrySink for ZipSink {
     }
 
     fn finish(self: Box<Self>) -> anyhow::Result<()> {
-        self.writer.finish()?;
-        Ok(())
+        let file = self.writer.finish()?;
+        sync_output(file)
     }
 }
 
-struct TarSink<W: Write> {
+/// A compression stream over the output file whose final block and trailer
+/// are written only when the stream is finished. Dropping such an encoder
+/// also finishes it but discards any write error, so it must be finished
+/// explicitly.
+trait FinishStream: Write {
+    fn finish_stream(self) -> std::io::Result<File>;
+}
+
+impl FinishStream for flate2::write::GzEncoder<File> {
+    fn finish_stream(self) -> std::io::Result<File> {
+        self.finish()
+    }
+}
+
+impl FinishStream for xz2::write::XzEncoder<File> {
+    fn finish_stream(self) -> std::io::Result<File> {
+        self.finish()
+    }
+}
+
+struct TarSink<W: FinishStream> {
     builder: tar::Builder<W>,
 }
 
-impl<W: Write> EntrySink for TarSink<W> {
+impl<W: FinishStream> EntrySink for TarSink<W> {
     fn add(&mut self, entry: &IndexEntry, data: &[u8]) -> anyhow::Result<()> {
         let mut header = tar::Header::new_gnu();
         header.set_size(data.len() as u64);
@@ -439,10 +466,25 @@ impl<W: Write> EntrySink for TarSink<W> {
         Ok(())
     }
 
-    fn finish(mut self: Box<Self>) -> anyhow::Result<()> {
-        self.builder.finish()?;
-        Ok(())
+    fn finish(self: Box<Self>) -> anyhow::Result<()> {
+        // `into_inner` writes the tar end-of-archive blocks; finishing the
+        // encoder then writes its last compressed block and trailer.
+        let encoder = self.builder.into_inner()?;
+        let file = encoder.finish_stream()?;
+        sync_output(file)
     }
+}
+
+/// Flush the finished output archive to disk so that write errors the
+/// filesystem reports only on sync (such as running out of space with
+/// delayed allocation) fail the conversion. Outputs that are not regular
+/// files, such as `/dev/null` or a pipe, cannot be synced and are skipped.
+fn sync_output(mut file: File) -> anyhow::Result<()> {
+    file.flush()?;
+    if file.metadata()?.is_file() {
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 fn mtime_to_zip_datetime(mtime_ms: i64) -> zip::DateTime {
