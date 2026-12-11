@@ -1510,15 +1510,21 @@ fn test_convert_zip_to_sbk() {
 /// Build an MCA file with a single chunk at slot (0,0) stored with compression
 /// type 3 (uncompressed) and the given payload.
 fn make_mca_single_uncompressed_chunk(payload: &[u8]) -> Vec<u8> {
+    make_mca_single_chunk(3, payload)
+}
+
+/// Build an MCA file with a single chunk at slot (0,0) stored with compression
+/// type `ctype` and the given already-encoded payload.
+fn make_mca_single_chunk(ctype: u8, payload: &[u8]) -> Vec<u8> {
     let total_len = 5 + payload.len();
-    let sectors = (total_len + 4095) / 4096;
+    let sectors = total_len.div_ceil(4096);
     assert!(sectors <= 255, "test chunk must be a valid MCA chunk");
     let mut file = vec![0u8; (2 + sectors) * 4096];
     let entry = (2u32 << 8) | sectors as u32;
     file[0..4].copy_from_slice(&entry.to_be_bytes());
     let pos = 2 * 4096;
     file[pos..pos + 4].copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
-    file[pos + 4] = 3; // uncompressed
+    file[pos + 4] = ctype;
     file[pos + 5..pos + 5 + payload.len()].copy_from_slice(payload);
     file
 }
@@ -2243,6 +2249,100 @@ fn test_mca_chunk_overrunning_its_sectors_is_stored_verbatim() {
     assert!(
         fs::read(out_dir.join("region/r.0.0.mca")).unwrap() == mca,
         "damaged region file must come back byte-identical"
+    );
+}
+
+// ─── MCA: LZ4 (type 4) chunks that lz4-java would reject ─────────────────────
+
+/// Checksum lz4-java's `LZ4BlockOutputStream` stores for a block's decoded bytes:
+/// XXH32 with seed `0x9747b28c`, masked to 28 bits by `StreamingXXHash32.asChecksum()`.
+fn lz4_java_checksum(decoded: &[u8]) -> u32 {
+    xxhash_rust::xxh32::xxh32(decoded, 0x9747_b28c) & 0x0FFF_FFFF
+}
+
+/// A chunk payload in lz4-java `LZ4BlockOutputStream` framing: one LZ4-compressed
+/// block with the given header fields, then the end marker.
+fn make_lz4_java_stream(compressed: &[u8], declared_len: u32, checksum: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"LZ4Block");
+    out.push(0x20); // LZ4-compressed method
+    out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&declared_len.to_le_bytes());
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out.extend_from_slice(compressed);
+    out.extend_from_slice(b"LZ4Block");
+    out.push(0x10);
+    out.extend_from_slice(&[0u8; 12]);
+    out
+}
+
+const LZ4_TEST_NBT: &[u8] = b"lz4 chunk nbt payload, lz4 chunk nbt payload, lz4 chunk nbt payload";
+
+/// Archive a world holding only `region/r.0.0.mca`, restore it, and return the
+/// restored region file.
+fn round_trip_region(mca: &[u8]) -> Vec<u8> {
+    let tmp = TempDir::new().unwrap();
+    let world_dir = tmp.path().join("world");
+    let archive = tmp.path().join("world.sbk");
+    let out_dir = tmp.path().join("restored");
+    fs::create_dir_all(world_dir.join("region")).unwrap();
+    fs::write(world_dir.join("region/r.0.0.mca"), mca).unwrap();
+
+    sbk::compress::compress(&world_dir, &default_opts(&world_dir, &archive)).unwrap();
+    sbk::decompress::decompress(&archive, &out_dir, 2).unwrap();
+    fs::read(out_dir.join("region/r.0.0.mca")).unwrap()
+}
+
+#[test]
+fn test_mca_valid_lz4_chunk_is_restored_as_zlib_chunk() {
+    // Control for the corruption tests below: an intact LZ4 chunk is preprocessed,
+    // so it comes back recompressed with zlib rather than byte-identical.
+    let compressed = lz4_flex::block::compress(LZ4_TEST_NBT);
+    let stream = make_lz4_java_stream(
+        &compressed,
+        LZ4_TEST_NBT.len() as u32,
+        lz4_java_checksum(LZ4_TEST_NBT),
+    );
+    let restored = round_trip_region(&make_mca_single_chunk(4, &stream));
+    let chunks = read_mca_chunks(&restored);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].3, LZ4_TEST_NBT);
+}
+
+#[test]
+fn test_mca_lz4_chunk_failing_its_block_checksum_is_stored_verbatim() {
+    // A flipped bit in the last byte of an LZ4 block (always a literal) still
+    // decodes, but lz4-java rejects the block checksum. The region file must be
+    // archived verbatim instead of being re-encoded as a valid zlib chunk.
+    let mut compressed = lz4_flex::block::compress(LZ4_TEST_NBT);
+    *compressed.last_mut().unwrap() ^= 0x01;
+    let stream = make_lz4_java_stream(
+        &compressed,
+        LZ4_TEST_NBT.len() as u32,
+        lz4_java_checksum(LZ4_TEST_NBT),
+    );
+    let mca = make_mca_single_chunk(4, &stream);
+    assert!(
+        round_trip_region(&mca) == mca,
+        "region file with a corrupt LZ4 block must come back byte-identical"
+    );
+}
+
+#[test]
+fn test_mca_lz4_chunk_shorter_than_declared_length_is_stored_verbatim() {
+    // The block decodes to fewer bytes than its header declares (the checksum
+    // matches the bytes it does decode to). lz4-java rejects this, so the region
+    // file must be archived verbatim.
+    let compressed = lz4_flex::block::compress(LZ4_TEST_NBT);
+    let stream = make_lz4_java_stream(
+        &compressed,
+        LZ4_TEST_NBT.len() as u32 + 8,
+        lz4_java_checksum(LZ4_TEST_NBT),
+    );
+    let mca = make_mca_single_chunk(4, &stream);
+    assert!(
+        round_trip_region(&mca) == mca,
+        "region file with a short LZ4 block must come back byte-identical"
     );
 }
 

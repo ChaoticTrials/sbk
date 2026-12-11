@@ -23,14 +23,27 @@ const LZ4_BLOCK_MAGIC: &[u8; 8] = b"LZ4Block";
 /// Size of the per-block header: magic + token + compressed_len + decompressed_len + checksum.
 const LZ4_BLOCK_HEADER_LEN: usize = 8 + 1 + 4 + 4 + 4;
 
+/// Seed of the XXH32 block checksum lz4-java's `LZ4BlockOutputStream` writes by default
+/// (`LZ4BlockOutputStream.DEFAULT_SEED`).
+const LZ4_BLOCK_CHECKSUM_SEED: u32 = 0x9747_b28c;
+
+/// lz4-java stores the block checksum through `StreamingXXHash32.asChecksum()`, which
+/// keeps only the low 28 bits of the hash.
+const LZ4_BLOCK_CHECKSUM_MASK: u32 = 0x0FFF_FFFF;
+
 /// Decode a stream in Java `LZ4BlockOutputStream` framing (MCA chunk compression type 4,
 /// vanilla Minecraft 24w04a+ with `region-file-compression: lz4`).
 ///
 /// Each block: 8-byte magic "LZ4Block", 1-byte token (high nibble = compression method:
 /// 0x10 raw, 0x20 LZ4-block-compressed; low nibble = compression level, ignored),
-/// compressed_len u32 LE, decompressed_len u32 LE, checksum u32 LE (not verified),
-/// then compressed_len payload bytes. A block with both lengths 0 is the end marker;
-/// clean EOF after a complete block also terminates the stream.
+/// compressed_len u32 LE, decompressed_len u32 LE, checksum u32 LE, then compressed_len
+/// payload bytes. A block with both lengths 0 is the end marker; clean EOF after a
+/// complete block also terminates the stream.
+///
+/// Like lz4-java's `LZ4BlockInputStream` (which Minecraft uses to read these chunks), a
+/// block must decode to exactly decompressed_len bytes whose masked XXH32 matches the
+/// stored checksum. A block that fails either check is corrupt; decoding it anyway would
+/// turn data Minecraft rejects into a valid chunk on restore.
 fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -57,7 +70,13 @@ fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
             data[pos + 15],
             data[pos + 16],
         ]) as usize;
-        // Checksum at pos+17..pos+21 is xxHash32 of the decompressed data; skipped.
+        let checksum = u32::from_le_bytes([
+            data[pos + 17],
+            data[pos + 18],
+            data[pos + 19],
+            data[pos + 20],
+        ]);
+        let block_offset = pos;
         pos += LZ4_BLOCK_HEADER_LEN;
 
         if compressed_len == 0 && decompressed_len == 0 {
@@ -79,6 +98,7 @@ fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         let payload = &data[pos..pos + compressed_len];
         pos += compressed_len;
 
+        let block_start = out.len();
         match token & 0xF0 {
             0x10 => {
                 if compressed_len != decompressed_len {
@@ -101,6 +121,25 @@ fn decompress_lz4_block_stream(data: &[u8]) -> anyhow::Result<Vec<u8>> {
                     method
                 ));
             }
+        }
+        let block = &out[block_start..];
+        if block.len() != decompressed_len {
+            return Err(anyhow::anyhow!(
+                "LZ4Block at offset {} decoded to {} bytes, but its header declares {}",
+                block_offset,
+                block.len(),
+                decompressed_len
+            ));
+        }
+        let actual =
+            xxhash_rust::xxh32::xxh32(block, LZ4_BLOCK_CHECKSUM_SEED) & LZ4_BLOCK_CHECKSUM_MASK;
+        if actual != checksum {
+            return Err(anyhow::anyhow!(
+                "LZ4Block checksum mismatch at offset {} (stored 0x{:08x}, computed 0x{:08x})",
+                block_offset,
+                checksum,
+                actual
+            ));
         }
     }
     Ok(out)
@@ -489,17 +528,62 @@ mod tests {
         file
     }
 
-    /// Build a Java `LZ4BlockOutputStream`-framed block.
-    fn make_lz4_block(token: u8, compressed: &[u8], decompressed_len: u32) -> Vec<u8> {
+    /// Checksum lz4-java's `LZ4BlockOutputStream` stores for a block's decoded bytes:
+    /// XXH32 with seed `0x9747b28c`, masked to 28 bits by `StreamingXXHash32.asChecksum()`.
+    fn lz4_java_checksum(decoded: &[u8]) -> u32 {
+        xxhash_rust::xxh32::xxh32(decoded, 0x9747_b28c) & 0x0FFF_FFFF
+    }
+
+    /// Build a Java `LZ4BlockOutputStream`-framed block with explicit header fields.
+    fn make_lz4_block_with_header(
+        token: u8,
+        payload: &[u8],
+        decompressed_len: u32,
+        checksum: u32,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"LZ4Block");
         out.push(token);
-        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&decompressed_len.to_le_bytes());
-        out.extend_from_slice(&0xDEADBEEFu32.to_le_bytes()); // dummy checksum (not verified)
-        out.extend_from_slice(compressed);
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(payload);
         out
     }
+
+    /// Build a valid Java `LZ4BlockOutputStream`-framed block whose payload decodes to `decoded`.
+    fn make_lz4_block(token: u8, payload: &[u8], decoded: &[u8]) -> Vec<u8> {
+        make_lz4_block_with_header(
+            token,
+            payload,
+            decoded.len() as u32,
+            lz4_java_checksum(decoded),
+        )
+    }
+
+    /// The end-of-stream block `LZ4BlockOutputStream.finish()` writes.
+    fn lz4_end_marker() -> Vec<u8> {
+        make_lz4_block_with_header(0x10, &[], 0, 0)
+    }
+
+    /// Decoded text of `LZ4_JAVA_SAMPLE`.
+    const LZ4_JAVA_SAMPLE_TEXT: &[u8] =
+        b"sbk lz4-java sample: sbk lz4-java sample: sbk lz4-java sample";
+
+    /// `LZ4_JAVA_SAMPLE_TEXT` written by lz4-java 1.8.0's `new LZ4BlockOutputStream(out)`
+    /// (the constructor Minecraft uses for region compression type 4): one LZ4-compressed
+    /// block followed by the end marker.
+    const LZ4_JAVA_SAMPLE: &[u8] = &[
+        0x4c, 0x5a, 0x34, 0x42, 0x6c, 0x6f, 0x63, 0x6b, 0x26, 0x20, 0x00, 0x00, 0x00, 0x3d, 0x00,
+        0x00, 0x00, 0x43, 0xf1, 0x58, 0x00, 0xff, 0x06, 0x73, 0x62, 0x6b, 0x20, 0x6c, 0x7a, 0x34,
+        0x2d, 0x6a, 0x61, 0x76, 0x61, 0x20, 0x73, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x3a, 0x20, 0x15,
+        0x00, 0x10, 0x50, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x4c, 0x5a, 0x34, 0x42, 0x6c, 0x6f, 0x63,
+        0x6b, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// Byte range of the first block's payload in `LZ4_JAVA_SAMPLE`: it follows the
+    /// 21-byte header, whose compressed_len field is 32.
+    const LZ4_JAVA_SAMPLE_PAYLOAD: std::ops::Range<usize> = 21..53;
 
     /// Parse an MCAP stream (with timestamps) into (local_x, local_z, nbt) tuples.
     fn parse_mcap(mcap: &[u8]) -> Vec<(u8, u8, Vec<u8>)> {
@@ -573,9 +657,8 @@ mod tests {
                     some nbt payload for the lz4 chunk test"
             .to_vec();
         let compressed = lz4_flex::block::compress(&nbt);
-        let mut stream = make_lz4_block(0x20, &compressed, nbt.len() as u32);
-        // End marker: zero lengths
-        stream.extend_from_slice(&make_lz4_block(0x10, &[], 0));
+        let mut stream = make_lz4_block(0x20, &compressed, &nbt);
+        stream.extend_from_slice(&lz4_end_marker());
 
         let mca = make_mca_single_chunk_raw_payload(4, &stream);
         let mcap = preprocess_mca_from_bytes(&mca).unwrap();
@@ -588,7 +671,7 @@ mod tests {
     fn lz4_raw_method_block() {
         let nbt = b"uncompressed raw block payload".to_vec();
         // Token 0x10 = raw/uncompressed method, no end marker (clean EOF)
-        let stream = make_lz4_block(0x10, &nbt, nbt.len() as u32);
+        let stream = make_lz4_block(0x10, &nbt, &nbt);
 
         let mca = make_mca_single_chunk_raw_payload(4, &stream);
         let mcap = preprocess_mca_from_bytes(&mca).unwrap();
@@ -598,8 +681,55 @@ mod tests {
     }
 
     #[test]
+    fn lz4_java_written_chunk_is_preprocessed() {
+        let mca = make_mca_single_chunk_raw_payload(4, LZ4_JAVA_SAMPLE);
+        let chunks = parse_mcap(&preprocess_mca_from_bytes(&mca).unwrap());
+        assert_eq!(chunks, vec![(0, 0, LZ4_JAVA_SAMPLE_TEXT.to_vec())]);
+    }
+
+    #[test]
+    fn lz4_block_with_flipped_payload_bit_is_rejected() {
+        let mut stream = LZ4_JAVA_SAMPLE.to_vec();
+        // The payload starts with a literal run, so flipping a bit in the first
+        // literal still decodes to the declared length, just with a different byte.
+        stream[LZ4_JAVA_SAMPLE_PAYLOAD.start + 2] ^= 0x01;
+        let payload = &stream[LZ4_JAVA_SAMPLE_PAYLOAD];
+        let decoded = lz4_flex::block::decompress(payload, LZ4_JAVA_SAMPLE_TEXT.len()).unwrap();
+        assert_eq!(decoded.len(), LZ4_JAVA_SAMPLE_TEXT.len());
+        assert_ne!(decoded, LZ4_JAVA_SAMPLE_TEXT);
+
+        let mca = make_mca_single_chunk_raw_payload(4, &stream);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn lz4_raw_block_with_wrong_checksum_is_rejected() {
+        let nbt = b"uncompressed raw block payload".to_vec();
+        let stream =
+            make_lz4_block_with_header(0x10, &nbt, nbt.len() as u32, lz4_java_checksum(&nbt) ^ 1);
+        let mca = make_mca_single_chunk_raw_payload(4, &stream);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
+    fn lz4_block_decoding_to_fewer_bytes_than_declared_is_rejected() {
+        let nbt = b"a block that decodes to fewer bytes than its header declares".to_vec();
+        let compressed = lz4_flex::block::compress(&nbt);
+        // Checksum over what the payload really decodes to, so only the length differs.
+        let mut stream = make_lz4_block_with_header(
+            0x20,
+            &compressed,
+            nbt.len() as u32 + 8,
+            lz4_java_checksum(&nbt),
+        );
+        stream.extend_from_slice(&lz4_end_marker());
+        let mca = make_mca_single_chunk_raw_payload(4, &stream);
+        assert!(preprocess_mca_from_bytes(&mca).is_err());
+    }
+
+    #[test]
     fn lz4_bad_magic_errors() {
-        let mut stream = make_lz4_block(0x20, &[1, 2, 3], 3);
+        let mut stream = make_lz4_block(0x20, &[1, 2, 3], &[1, 2, 3]);
         stream[0] = b'X'; // corrupt the magic
         let mca = make_mca_single_chunk_raw_payload(4, &stream);
         assert!(preprocess_mca_from_bytes(&mca).is_err());

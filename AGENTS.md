@@ -67,7 +67,7 @@ Extension classifies files into four groups (IDs 0–3):
 | 2  | JSON  | `*.json`             | Minify via `serde_json` (`preserve_order` + `arbitrary_precision`)         |
 | 3  | RAW   | everything else      | Verbatim                                                                   |
 
-If preprocessing fails for a file (corrupt data, unknown chunk compression, a chunk length that exceeds its sectors, external `.mcc` oversized chunks, non-gzip `.dat`, invalid JSON, or any `.mca` under 8192 bytes), the file is reassigned to RAW (group 3) and stored verbatim, a lossless fallback; the index just records group_id 3.
+If preprocessing fails for a file (corrupt data, unknown chunk compression, an LZ4 block whose checksum or decoded length does not match its header, a chunk length that exceeds its sectors, external `.mcc` oversized chunks, non-gzip `.dat`, invalid JSON, or any `.mca` under 8192 bytes), the file is reassigned to RAW (group 3) and stored verbatim, a lossless fallback; the index just records group_id 3.
 
 ### MCAP format (internal, in-memory only)
 
