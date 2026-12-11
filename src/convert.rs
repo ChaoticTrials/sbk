@@ -126,16 +126,14 @@ pub fn convert_to_sbk(
             // and the tar reader would then end cleanly at an entry boundary
             // and drop every entry stored in later members.
             let decoder = flate2::read::MultiGzDecoder::new(file);
-            let mut tar = tar::Archive::new(decoder);
-            tar.unpack(temp_dir.path())
+            unpack_tar_strict(tar::Archive::new(decoder), temp_dir.path())
                 .with_context(|| format!("failed to unpack tar.gz '{}'", archive.display()))?;
         }
         ConvertFormat::TarXz => {
             let file = File::open(archive)
                 .with_context(|| format!("failed to open '{}'", archive.display()))?;
             let decoder = xz2::read::XzDecoder::new(file);
-            let mut tar = tar::Archive::new(decoder);
-            tar.unpack(temp_dir.path())
+            unpack_tar_strict(tar::Archive::new(decoder), temp_dir.path())
                 .with_context(|| format!("failed to unpack tar.xz '{}'", archive.display()))?;
         }
         ConvertFormat::Sbk => {
@@ -157,6 +155,45 @@ pub fn convert_to_sbk(
     crate::compress::compress(temp_dir.path(), &opts)?;
 
     Ok(0)
+}
+
+/// Unpack every entry of `tar` below `dst`, failing on any entry that cannot
+/// be unpacked.
+///
+/// `tar::Archive::unpack` silently skips an entry whose path contains a `..`
+/// component (a directory traversal guard) and reports success, which would
+/// leave files missing from the converted archive. Entries are unpacked one by
+/// one here so that a skipped entry becomes an error that names it. Directory
+/// entries are applied last, in reverse path order, as the tar crate does, so
+/// restrictive directory permissions cannot block their contents.
+fn unpack_tar_strict<R: Read>(mut tar: tar::Archive<R>, dst: &Path) -> anyhow::Result<()> {
+    let mut directories = Vec::new();
+    for entry in tar.entries().context("failed to read tar entries")? {
+        let mut entry = entry.context("failed to read tar entry")?;
+        if entry.header().entry_type() == tar::EntryType::Directory {
+            directories.push(entry);
+        } else {
+            unpack_entry_in(&mut entry, dst)?;
+        }
+    }
+    directories.sort_by_key(|dir| std::cmp::Reverse(dir.path_bytes().into_owned()));
+    for mut dir in directories {
+        unpack_entry_in(&mut dir, dst)?;
+    }
+    Ok(())
+}
+
+fn unpack_entry_in<R: Read>(entry: &mut tar::Entry<'_, R>, dst: &Path) -> anyhow::Result<()> {
+    let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+    let unpacked = entry
+        .unpack_in(dst)
+        .with_context(|| format!("failed to unpack tar entry '{name}'"))?;
+    if !unpacked {
+        anyhow::bail!(
+            "tar entry '{name}' has an unsafe path (it contains a '..' component) and cannot be converted"
+        );
+    }
+    Ok(())
 }
 
 /// Reconstruct the original file bytes from the preprocessed stream bytes.

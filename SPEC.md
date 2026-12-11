@@ -706,6 +706,8 @@ NOTES:
     valid UTF-8) are skipped with a warning.
     zip → SBK preserves each zip entry's mtime, and rejects zip entries whose names would
     escape the extraction directory (zip-slip guard).
+    tar.gz/tar.xz → SBK fails, naming the entry, when an entry's path contains a ".." component
+    instead of dropping it, and writes no output.
     tar.gz → SBK reads every gzip member of a multi-member gzip stream (RFC 1952), so
     entries stored after the first member are converted too.
 ```
