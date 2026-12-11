@@ -706,8 +706,15 @@ NOTES:
     other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress,
     so entries it cannot store (symlinks, names containing a backslash, bytes that are not
     valid UTF-8, or paths longer than 65535 bytes) are skipped with a warning.
+    SBK → zip stores each entry's mtime in an Info-ZIP extended timestamp field (header ID
+    0x5455, flags 0x01, signed 32-bit Unix seconds, rounded down) so tools that read it restore
+    the correct instant in any time zone. The DOS date and time next to it is the UTC wall-clock
+    time, which keeps the output independent of the machine's time zone. An mtime outside the
+    signed 32-bit range has only the DOS time (and one before 1970 has the 1980 default).
     zip → SBK preserves each zip entry's mtime, and rejects zip entries whose names would
-    escape the extraction directory (zip-slip guard).
+    escape the extraction directory (zip-slip guard). The extended timestamp field is used when
+    present. Otherwise the DOS date and time is read as UTC, so for a zip written by a tool that
+    stores local time the result is offset by that tool's UTC offset.
     tar.gz/tar.xz → SBK fails, naming the entry, when an entry's path contains a ".." component
     instead of dropping it, and writes no output.
     tar.gz → SBK reads every gzip member of a multi-member gzip stream (RFC 1952), so

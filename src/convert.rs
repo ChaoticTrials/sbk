@@ -104,13 +104,10 @@ pub fn convert_to_sbk(
                     .with_context(|| format!("failed to create '{}'", out_path.display()))?;
                 std::io::copy(&mut entry, &mut out_file)?;
                 drop(out_file);
-                // Restore the entry's mtime (assumed UTC) so it survives into
-                // the SBK index. Entries without a valid datetime keep the
-                // extraction time.
-                if let Some(dt) = entry.last_modified()
-                    && let Ok(pdt) = time::PrimitiveDateTime::try_from(dt)
-                {
-                    let secs = pdt.assume_utc().unix_timestamp();
+                // Restore the entry's mtime so it survives into the SBK
+                // index. Entries without any usable time keep the extraction
+                // time.
+                if let Some(secs) = zip_entry_unix_seconds(&entry) {
                     let ft = filetime::FileTime::from_unix_time(secs, 0);
                     filetime::set_file_mtime(&out_path, ft).with_context(|| {
                         format!("failed to set mtime on '{}'", out_path.display())
@@ -521,10 +518,17 @@ impl EntrySink for ZipSink {
         use zip::CompressionMethod;
         use zip::write::SimpleFileOptions;
 
-        let opts = SimpleFileOptions::default()
+        let mut opts = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(self.level as i64))
-            .last_modified_time(mtime_to_zip_datetime(entry.mtime_ms));
+            .last_modified_time(mtime_to_zip_datetime(entry.mtime_ms))
+            .into_full_options();
+        if let Some(secs) = extended_timestamp_seconds(entry.mtime_ms) {
+            let mut field = [0u8; 5];
+            field[0] = EXTENDED_TIMESTAMP_MODIFIED;
+            field[1..].copy_from_slice(&secs.to_le_bytes());
+            opts.add_extra_data(EXTENDED_TIMESTAMP_HEADER_ID, field, false)?;
+        }
         self.writer.start_file(&entry.path, opts)?;
         self.writer.write_all(data)?;
         Ok(())
@@ -598,6 +602,45 @@ fn sync_output(mut file: File) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Header ID of the Info-ZIP extended timestamp extra field, which stores
+/// times as seconds since the Unix epoch
+/// (<https://libzip.org/specifications/extrafld.txt>).
+const EXTENDED_TIMESTAMP_HEADER_ID: u16 = 0x5455;
+
+/// Flags byte of an extended timestamp field that carries only a modification
+/// time.
+const EXTENDED_TIMESTAMP_MODIFIED: u8 = 0x01;
+
+/// The modification time as the signed 32-bit seconds an extended timestamp
+/// field holds, rounded down. `None` when it does not fit; the entry then has
+/// only its DOS time.
+fn extended_timestamp_seconds(mtime_ms: i64) -> Option<i32> {
+    i32::try_from(mtime_ms.div_euclid(1000)).ok()
+}
+
+/// The modification time of a zip entry in Unix seconds.
+///
+/// The extended timestamp field is an absolute instant and wins when present.
+/// Otherwise the DOS date and time is used. DOS time carries no time zone and
+/// ordinary zip tools write local time, but it is read as UTC here so that the
+/// result does not depend on the machine's time zone setting.
+fn zip_entry_unix_seconds<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<i64> {
+    let extended = entry.extra_data_fields().find_map(|field| match field {
+        zip::extra_fields::ExtraField::ExtendedTimestamp(ts) => ts.mod_time(),
+        _ => None,
+    });
+    if let Some(secs) = extended {
+        // The field holds a signed 32-bit count, so times before 1970 are
+        // stored as the two's-complement bit pattern.
+        return Some(i64::from(secs as i32));
+    }
+    let pdt = time::PrimitiveDateTime::try_from(entry.last_modified()?).ok()?;
+    Some(pdt.assume_utc().unix_timestamp())
+}
+
+/// The DOS date and time written next to the extended timestamp for readers
+/// that ignore it. It is the UTC wall-clock time, which keeps the output
+/// byte-identical regardless of the machine's time zone setting.
 fn mtime_to_zip_datetime(mtime_ms: i64) -> zip::DateTime {
     if mtime_ms < 0 {
         return zip::DateTime::default();
