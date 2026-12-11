@@ -479,7 +479,7 @@ The index contains only files that passed all compression filters. Excluded file
 
 ## 7. Threading Model
 
-`sbk` is designed to saturate all available cores at every stage. The user controls thread count with `--threads N` (default: half of logical cores, min 1). One global Rayon thread pool of size N is created once at startup via `build_global()` and reused everywhere, including nested parallel calls.
+`sbk` is designed to saturate all available cores at every stage. The user controls thread count with `--threads N` (1 to 256, default: half of logical cores, min 1; values outside that range are rejected by the argument parser before any I/O). One global Rayon thread pool of size N is created once at startup via `build_global()` and reused everywhere, including nested parallel calls.
 
 ### 7.1 Compression Thread Pipeline
 
@@ -639,7 +639,7 @@ USAGE:
 
 COMPRESS OPTIONS:
   -o, --output  <file.sbk>           Default: <world_dir_name>.sbk in current dir
-  -t, --threads <n>                  Default: half of logical cores (min 1)
+  -t, --threads <n>                  1 to 256; default: half of logical cores (min 1)
   -l, --level     <1-9>              Compression level; default 3. For zstd, mapped to 3–19 internally.
       --algorithm <lzma2|zstd>       Compression algorithm; default lzma2
       --max-age   <ms>               Skip files not modified within the last N milliseconds
@@ -653,27 +653,27 @@ COMPRESS OPTIONS:
 
 DECOMPRESS OPTIONS:
   -o, --output  <dir>                Default: <world_name>/ in current dir
-  -t, --threads <n>                  Default: half of logical cores (min 1)
+  -t, --threads <n>                  1 to 256; default: half of logical cores (min 1)
   -q, --quiet                        Suppress output
 
 EXTRACT OPTIONS:
   <pattern>...                       One or more exact paths or glob patterns (required)
   -o, --output  <dir>                Default: current dir; preserves subdirectory structure
-  -t, --threads <n>                  Default: half of logical cores (min 1)
+  -t, --threads <n>                  1 to 256; default: half of logical cores (min 1)
   -q, --quiet                        Suppress output
 
 INFO OPTIONS:
   --list                             Print full file manifest table
 
 VERIFY OPTIONS:
-  -t, --threads <n>                  Default: half of logical cores (min 1); used for parallel frame hashing
+  -t, --threads <n>                  1 to 256; default: half of logical cores (min 1); used for parallel frame hashing
 
 CONVERT OPTIONS:
   <archive>                          Input: .sbk, .zip, .tar.gz, or .tar.xz — format auto-detected
   --to <format>                      Target: zip, tar.gz, tar.xz (required when input is SBK)
                                      Omit when input is zip/tar to convert to SBK automatically
   -o, --output  <file>               Default: <archive_stem>.<ext> in current dir
-  -t, --threads <n>                  Default: half of logical cores (min 1)
+  -t, --threads <n>                  1 to 256; default: half of logical cores (min 1)
   -l, --level   <1-9>                Compression level for the output format; default 6
   -a, --algorithm <lzma2|zstd>       Algorithm for output SBK only; default lzma2
 
