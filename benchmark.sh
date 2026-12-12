@@ -47,7 +47,9 @@ fmt_ratio() {
 
 fmt_time() {
     local ms=$1
-    if (( ms < 60000 )); then
+    if (( ms < 0 )); then
+        echo "FAILED"
+    elif (( ms < 60000 )); then
         awk "BEGIN { printf \"%.2fs\", $ms / 1000 }"
     else
         awk "BEGIN { printf \"%.0fm %ds\", int($ms/60000), int(($ms%60000)/1000) }"
@@ -55,11 +57,22 @@ fmt_time() {
 }
 
 # Run a command, store elapsed ms in global _ms. Returns the command's exit code.
+# A failed command leaves _ms=-1, which fmt_time renders as FAILED.
 run_timed() {
     local _t; _t=$(date +%s%3N)
     if "$@"; then _ms=$(( $(date +%s%3N) - _t )); return 0
-    else           _ms=0;                          return 1
+    else           _ms=-1;                         return 1
     fi
+}
+
+# Number of failed decompression steps; any failure makes the run exit non-zero.
+DECOMPRESS_FAILURES=0
+
+# run_timed for a decompression step. The failure is recorded (the time shows
+# as FAILED in the results) instead of aborting the remaining measurements.
+run_timed_decompress() {
+    run_timed "$@" || DECOMPRESS_FAILURES=$(( DECOMPRESS_FAILURES + 1 ))
+    return 0
 }
 
 # zip needs cd first; run in a subshell so the cd stays local.
@@ -164,7 +177,7 @@ for version_dir in "$WORK_DIR"/*/; do
             if run_timed "$SBK" compress "$world_dir" -o "$out" --algorithm lzma2 -l "$l" -t "$THREADS" >/dev/null 2>&1; then
                 lzma_ms_c[$l]=$_ms; lzma_sz[$l]=$(du -sb "$out" | awk '{print $1}')
                 rm -rf "$DEC_DIR/lzma$l"; mkdir -p "$DEC_DIR/lzma$l"
-                run_timed "$SBK" decompress "$out" -o "$DEC_DIR/lzma$l/" -t "$THREADS" >/dev/null 2>&1 || true
+                run_timed_decompress "$SBK" decompress "$out" -o "$DEC_DIR/lzma$l/" -t "$THREADS" >/dev/null 2>&1
                 lzma_ms_d[$l]=$_ms; rm -f "$out"; lzma_ok[$l]=true
                 echo "$(fmt_size ${lzma_sz[$l]})  $(fmt_ratio $raw_bytes ${lzma_sz[$l]})  c:$(fmt_time ${lzma_ms_c[$l]})  d:$(fmt_time ${lzma_ms_d[$l]})"
             else echo "FAILED"; fi
@@ -176,7 +189,7 @@ for version_dir in "$WORK_DIR"/*/; do
             if run_timed "$SBK" compress "$world_dir" -o "$out" --algorithm zstd -l "$l" -t "$THREADS" >/dev/null 2>&1; then
                 zstd_ms_c[$l]=$_ms; zstd_sz[$l]=$(du -sb "$out" | awk '{print $1}')
                 rm -rf "$DEC_DIR/zstd$l"; mkdir -p "$DEC_DIR/zstd$l"
-                run_timed "$SBK" decompress "$out" -o "$DEC_DIR/zstd$l/" -t "$THREADS" >/dev/null 2>&1 || true
+                run_timed_decompress "$SBK" decompress "$out" -o "$DEC_DIR/zstd$l/" -t "$THREADS" >/dev/null 2>&1
                 zstd_ms_d[$l]=$_ms; rm -f "$out"; zstd_ok[$l]=true
                 echo "$(fmt_size ${zstd_sz[$l]})  $(fmt_ratio $raw_bytes ${zstd_sz[$l]})  c:$(fmt_time ${zstd_ms_c[$l]})  d:$(fmt_time ${zstd_ms_d[$l]})"
             else echo "FAILED"; fi
@@ -189,7 +202,7 @@ for version_dir in "$WORK_DIR"/*/; do
         if run_timed _do_zip "$world_parent" "$out_zip" "$world" >/dev/null 2>&1; then
             ms_zip_c=$_ms; sz_zip=$(du -sb "$out_zip" | awk '{print $1}')
             rm -rf "$DEC_DIR/zip"; mkdir -p "$DEC_DIR/zip"
-            run_timed unzip -q "$out_zip" -d "$DEC_DIR/zip/" >/dev/null 2>&1 || true
+            run_timed_decompress unzip -q "$out_zip" -d "$DEC_DIR/zip/" >/dev/null 2>&1
             ms_zip_d=$_ms; rm -f "$out_zip"; zip_ok=true
             echo "$(fmt_size $sz_zip)  $(fmt_ratio $raw_bytes $sz_zip)  c:$(fmt_time $ms_zip_c)  d:$(fmt_time $ms_zip_d)"
         else echo "FAILED"; fi
@@ -202,7 +215,7 @@ for version_dir in "$WORK_DIR"/*/; do
             if run_timed tar -czf "$out_tgz" -C "$world_parent" "$world" >/dev/null 2>&1; then
                 ms_tgz_c=$_ms; sz_tgz=$(du -sb "$out_tgz" | awk '{print $1}')
                 rm -rf "$DEC_DIR/tgz"; mkdir -p "$DEC_DIR/tgz"
-                run_timed tar -xzf "$out_tgz" -C "$DEC_DIR/tgz/" >/dev/null 2>&1 || true
+                run_timed_decompress tar -xzf "$out_tgz" -C "$DEC_DIR/tgz/" >/dev/null 2>&1
                 ms_tgz_d=$_ms; rm -f "$out_tgz"; tgz_ok=true
                 echo "$(fmt_size $sz_tgz)  $(fmt_ratio $raw_bytes $sz_tgz)  c:$(fmt_time $ms_tgz_c)  d:$(fmt_time $ms_tgz_d)"
             else echo "FAILED"; fi
@@ -216,7 +229,7 @@ for version_dir in "$WORK_DIR"/*/; do
             if run_timed 7z a "$out_7z" "$world_dir" >/dev/null 2>&1; then
                 ms_7z_c=$_ms; sz_7z=$(du -sb "$out_7z" | awk '{print $1}')
                 rm -rf "$DEC_DIR/7z"; mkdir -p "$DEC_DIR/7z"
-                run_timed 7z x "$out_7z" -o"$DEC_DIR/7z/" >/dev/null 2>&1 || true
+                run_timed_decompress 7z x "$out_7z" -o"$DEC_DIR/7z/" >/dev/null 2>&1
                 ms_7z_d=$_ms; rm -f "$out_7z"; z7_ok=true
                 echo "$(fmt_size $sz_7z)  $(fmt_ratio $raw_bytes $sz_7z)  c:$(fmt_time $ms_7z_c)  d:$(fmt_time $ms_7z_d)"
             else echo "FAILED"; fi
@@ -295,4 +308,8 @@ Requires: `zip`, `unzip`. Optional: `tar` (for tar.gz), `7z` (`sudo apt install 
 HOWTO
 
 echo ""
+if (( DECOMPRESS_FAILURES > 0 )); then
+    echo "✗  $DECOMPRESS_FAILURES decompression step(s) failed; the affected rows are marked FAILED in BENCHMARK.md." >&2
+    exit 1
+fi
 echo "✓  Done — results written to BENCHMARK.md."
