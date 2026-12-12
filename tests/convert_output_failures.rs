@@ -180,6 +180,48 @@ fn convert_to_zip_fails_when_the_central_directory_cannot_be_written() {
     assert_convert_fails_when_last_byte_cannot_be_written("zip");
 }
 
+/// A failed finish must leave only sbk's own error on stderr: the zip
+/// writer's drop-time retry of the finalization must not print a diagnostic
+/// of its own in front of it.
+#[test]
+fn failed_zip_finish_leaves_only_sbks_error_on_stderr() {
+    let (tmp, archive) = archive_with_incompressible_files();
+    let full_size = complete_output_size(&archive, "zip", tmp.path());
+    let output = tmp.path().join("truncated.zip");
+
+    let out = convert_with_file_size_limit(&archive, "zip", &output, full_size - 1);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "stderr: {stderr:?}");
+    assert!(
+        !stderr.contains("ZipWriter"),
+        "the zip library's own diagnostic must not reach stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.starts_with("error: ") && stderr.trim_end().lines().count() == 1,
+        "stderr must hold exactly sbk's one-line error: {stderr:?}"
+    );
+}
+
+/// A write that fails while entries are still being added abandons a
+/// half-written archive; dropping it must not make the zip library print a
+/// diagnostic either.
+#[test]
+fn zip_write_failure_while_adding_entries_leaves_only_sbks_error_on_stderr() {
+    let (tmp, archive) = archive_with_incompressible_files();
+    let full_size = complete_output_size(&archive, "zip", tmp.path());
+    let output = tmp.path().join("truncated.zip");
+
+    let out = convert_with_file_size_limit(&archive, "zip", &output, full_size / 2);
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "stderr: {stderr:?}");
+    assert!(
+        stderr.starts_with("error: ") && stderr.trim_end().lines().count() == 1,
+        "stderr must hold exactly sbk's one-line error: {stderr:?}"
+    );
+}
+
 /// The limit itself must not make a conversion fail when the complete
 /// archive fits, so the failures above come from the missing last byte.
 #[test]

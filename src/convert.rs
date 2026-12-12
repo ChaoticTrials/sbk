@@ -1,7 +1,9 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use anyhow::Context;
 
@@ -334,10 +336,7 @@ pub fn convert_from_sbk(
     // the output file handle, is dropped before the `.part` file is deleted.
     let (part_file, out) = open_output(output)?;
     let mut sink: Box<dyn EntrySink> = match format {
-        ConvertFormat::Zip => Box::new(ZipSink {
-            writer: zip::ZipWriter::new(out),
-            level,
-        }),
+        ConvertFormat::Zip => Box::new(ZipSink::new(out, output, level)?),
         ConvertFormat::TarGz => Box::new(TarSink {
             builder: tar::Builder::new(flate2::write::GzEncoder::new(
                 out,
@@ -515,9 +514,107 @@ trait EntrySink {
     fn finish(self: Box<Self>) -> anyhow::Result<()>;
 }
 
+/// The output file of a zip archive, which goes quiet once the archive is
+/// abandoned.
+///
+/// `zip::ZipWriter` finalizes an unfinished archive again when it is dropped,
+/// and prints its own diagnostic to stderr if that fails. That drop-time retry
+/// runs after a failed `finish` and on every error path that discards a
+/// half-written archive, where the output is already unusable and the
+/// conversion reports its own error. The archive is abandoned after the first
+/// failed write or seek and when `ZipSink` is dropped. From then on writes are
+/// discarded and failed seeks are ignored, so the retry has nothing to report.
+struct ZipOutput<W = File> {
+    file: W,
+    abandoned: Rc<Cell<bool>>,
+}
+
+impl<W> ZipOutput<W> {
+    /// Record a failed operation: the archive is unusable from here on.
+    /// An interrupted call is not a failure: `Write::write_all` retries it.
+    fn note<T>(&self, result: std::io::Result<T>) -> std::io::Result<T> {
+        if let Err(e) = &result
+            && e.kind() != std::io::ErrorKind::Interrupted
+        {
+            self.abandoned.set(true);
+        }
+        result
+    }
+}
+
+impl<W: Write> Write for ZipOutput<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.abandoned.get() {
+            return Ok(buf.len());
+        }
+        let result = self.file.write(buf);
+        self.note(result)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.abandoned.get() {
+            return Ok(());
+        }
+        let result = self.file.flush();
+        self.note(result)
+    }
+}
+
+impl<W: Seek> Seek for ZipOutput<W> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let result = self.file.seek(pos);
+        if self.abandoned.get() {
+            return Ok(result.unwrap_or(0));
+        }
+        self.note(result)
+    }
+}
+
 struct ZipSink {
-    writer: zip::ZipWriter<File>,
+    /// `None` once `finish` has taken the writer.
+    writer: Option<zip::ZipWriter<ZipOutput>>,
+    abandoned: Rc<Cell<bool>>,
     level: u32,
+}
+
+impl ZipSink {
+    /// Start a zip archive on `out`, which was opened for the path `output`.
+    ///
+    /// Each local file header is patched with its final sizes after the data
+    /// is written, so the output must be seekable. A pipe, FIFO or terminal is
+    /// rejected here, before any entry is written, with a message that names
+    /// it and the formats that can stream.
+    fn new(mut out: File, output: &Path, level: u32) -> anyhow::Result<Self> {
+        if let Err(e) = out.stream_position() {
+            if e.kind() == std::io::ErrorKind::NotSeekable {
+                anyhow::bail!(
+                    "zip output requires a seekable file, but '{}' is not (a pipe or terminal, \
+                     for example); write to a regular file, or use --to tar.gz or --to tar.xz \
+                     to stream to a pipe",
+                    output.display()
+                );
+            }
+            return Err(e).with_context(|| format!("failed to use output '{}'", output.display()));
+        }
+        let abandoned = Rc::new(Cell::new(false));
+        let writer = zip::ZipWriter::new(ZipOutput {
+            file: out,
+            abandoned: Rc::clone(&abandoned),
+        });
+        Ok(Self {
+            writer: Some(writer),
+            abandoned,
+            level,
+        })
+    }
+}
+
+impl Drop for ZipSink {
+    fn drop(&mut self) {
+        // A finished archive has already taken its writer; any writer still
+        // here belongs to a conversion that is being abandoned.
+        self.abandoned.set(true);
+    }
 }
 
 /// Whether a zip entry of `len` uncompressed bytes must be written as ZIP64.
@@ -549,14 +646,27 @@ impl EntrySink for ZipSink {
             field[1..].copy_from_slice(&secs.to_le_bytes());
             opts.add_extra_data(EXTENDED_TIMESTAMP_HEADER_ID, field, false)?;
         }
-        self.writer.start_file(&entry.path, opts)?;
-        self.writer.write_all(data)?;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("zip archive was already finished"))?;
+        writer.start_file(&entry.path, opts)?;
+        writer.write_all(data)?;
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> anyhow::Result<()> {
-        let file = self.writer.finish()?;
-        sync_output(file)
+    fn finish(mut self: Box<Self>) -> anyhow::Result<()> {
+        let writer = self
+            .writer
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("zip archive was already finished"))?;
+        let output = writer.finish()?;
+        // Output discarded after a failed write must never count as a finished
+        // archive, even if the zip library did not report that failure.
+        if self.abandoned.get() {
+            anyhow::bail!("zip output was not written completely");
+        }
+        sync_output(output.file)
     }
 }
 
@@ -681,7 +791,80 @@ fn mtime_to_zip_datetime(mtime_ms: i64) -> zip::DateTime {
 
 #[cfg(test)]
 mod tests {
-    use super::zip_entry_needs_large_file;
+    use std::cell::Cell;
+    use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+    use std::rc::Rc;
+
+    use super::{EntrySink, ZipOutput, ZipSink, zip_entry_needs_large_file};
+
+    /// A seekable in-memory output whose first write is interrupted, as a
+    /// system call can be by a signal. `Write::write_all` retries it.
+    struct InterruptedOnce {
+        inner: Cursor<Vec<u8>>,
+        interrupted: bool,
+    }
+
+    impl Write for InterruptedOnce {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            self.inner.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for InterruptedOnce {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    #[test]
+    fn interrupted_zip_write_is_retried_without_discarding_the_archive() {
+        let abandoned = Rc::new(Cell::new(false));
+        let mut writer = zip::ZipWriter::new(ZipOutput {
+            file: InterruptedOnce {
+                inner: Cursor::new(Vec::new()),
+                interrupted: false,
+            },
+            abandoned: Rc::clone(&abandoned),
+        });
+        writer
+            .start_file("a.txt", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"payload that must survive").unwrap();
+        let output = writer.finish().unwrap();
+
+        assert!(!abandoned.get(), "an interrupted write is not a failure");
+        let mut archive =
+            zip::ZipArchive::new(Cursor::new(output.file.inner.into_inner())).unwrap();
+        let mut content = String::new();
+        archive
+            .by_name("a.txt")
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content, "payload that must survive");
+    }
+
+    #[test]
+    fn abandoned_zip_sink_never_reports_a_successful_finish() {
+        let file = tempfile::tempfile().unwrap();
+        let sink = ZipSink::new(file, std::path::Path::new("out.zip"), 6).unwrap();
+        sink.abandoned.set(true);
+
+        let result = EntrySink::finish(Box::new(sink));
+
+        assert!(
+            result.is_err(),
+            "discarded output must not count as success"
+        );
+    }
 
     const ZIP_32BIT_LIMIT: u64 = u32::MAX as u64;
 

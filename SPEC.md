@@ -722,6 +722,10 @@ NOTES:
     target and renamed onto it, so the link stays in place. An existing output that is not a
     regular file (/dev/null, a FIFO) cannot be replaced atomically and is written to directly.
     An existing regular output keeps its permission bits (on Unix); a new output follows the umask.
+    Zip output needs a seekable file because each local header is patched with its final sizes;
+    a pipe, FIFO or terminal is rejected before any entry is written with an error that names the
+    output and points to tar.gz and tar.xz, which stream. /dev/null is seekable and accepted.
+    A failed zip conversion prints only sbk's own error on stderr.
     other → SBK: extracts to a temporary directory in the output's directory (for a symlinked
     output, the directory of the link's final target), never the system temporary directory,
     so only the output drive needs free space. The directory is removed on success and on
