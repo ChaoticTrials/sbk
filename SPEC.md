@@ -94,7 +94,7 @@ cutoff_ms = now_unix_ms - N
 include file if: file_mtime_ms >= cutoff_ms
 ```
 
-`N` is a positive integer in **milliseconds**. It must be ≥ 1. A value of `0` is rejected at startup before any files are read.
+`N` is a positive integer in **milliseconds**. It must be ≥ 1. A value of `0` is rejected at startup before any files are read. The subtraction saturates: an `N` larger than `i64::MAX` places the cutoff before every possible mtime, so it excludes nothing.
 
 Examples:
 - `--max-age 3600000` — only files modified in the last hour (3 600 000 ms)
@@ -215,7 +215,7 @@ pub fn accept(
 
     // 2. Relative age filter
     if let Some(age) = max_age_ms {
-        if mtime_ms < now_ms - age as i64 { return false; }
+        if mtime_ms < now_ms.saturating_sub(i64::try_from(age).unwrap_or(i64::MAX)) { return false; }
     }
 
     // 3. Absolute timestamp filter

@@ -28,6 +28,15 @@ pub fn capture_now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Oldest accepted mtime for `--max-age`: `now_ms - max_age_ms`, saturating.
+///
+/// An age beyond `i64::MAX` ms cannot be represented as a timestamp offset, so
+/// it is clamped: it still places the cutoff far before any real mtime, which
+/// means "no age limit" rather than a wrapped cutoff in the future.
+pub(crate) fn max_age_cutoff_ms(now_ms: i64, max_age_ms: u64) -> i64 {
+    now_ms.saturating_sub(i64::try_from(max_age_ms).unwrap_or(i64::MAX))
+}
+
 /// Returns true if this file should be included in the archive.
 /// rel_path:    forward-slash-separated relative path within the world directory.
 /// mtime_ms:    file's last-modified time in milliseconds since Unix epoch.
@@ -50,7 +59,7 @@ pub fn accept(
 
     // 2. Relative age filter: file must be newer than (now - max_age_ms)
     if let Some(age) = max_age_ms
-        && mtime_ms < now_ms - age as i64
+        && mtime_ms < max_age_cutoff_ms(now_ms, age)
     {
         return false;
     }
@@ -130,6 +139,35 @@ mod tests {
             &FilterMode::None,
             false
         ));
+    }
+
+    #[test]
+    fn max_age_above_i64_max_places_no_limit_on_file_age() {
+        for age in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            assert!(
+                accept(
+                    "level.dat",
+                    0,
+                    1_700_000_000_000,
+                    Some(age),
+                    None,
+                    &FilterMode::None,
+                    false
+                ),
+                "age {age} must not exclude an old file"
+            );
+        }
+    }
+
+    #[test]
+    fn max_age_cutoff_never_wraps_or_overflows() {
+        let now = 1_700_000_000_000;
+        assert_eq!(max_age_cutoff_ms(now, 100), now - 100);
+        assert_eq!(max_age_cutoff_ms(now, i64::MAX as u64), now - i64::MAX);
+        assert_eq!(max_age_cutoff_ms(now, i64::MAX as u64 + 1), now - i64::MAX);
+        assert_eq!(max_age_cutoff_ms(now, u64::MAX), now - i64::MAX);
+        assert_eq!(max_age_cutoff_ms(i64::MIN, u64::MAX), i64::MIN);
+        assert_eq!(max_age_cutoff_ms(i64::MIN, 1), i64::MIN);
     }
 
     #[test]

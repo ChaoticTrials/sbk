@@ -681,7 +681,7 @@ where
             )
         );
         if let Some(age) = opts.max_age {
-            let cutoff = now_ms - age as i64;
+            let cutoff = crate::filter::max_age_cutoff_ms(now_ms, age);
             println!("--max-age {} ms  →  cutoff timestamp: {}", age, cutoff);
         }
         if let Some(since) = opts.since {
