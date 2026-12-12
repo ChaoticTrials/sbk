@@ -17,6 +17,25 @@
 use anyhow::Context;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+enum OpenError {
+    /// A file with the chosen name is already there.
+    Exists(PathBuf),
+    Failed(anyhow::Error),
+}
+
+impl OpenError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            OpenError::Exists(path) => anyhow::anyhow!(
+                "failed to create temporary file '{}': it already exists",
+                path.display()
+            ),
+            OpenError::Failed(e) => e,
+        }
+    }
+}
 
 /// The in-progress `.part` file for an output path. It is deleted on drop
 /// unless [`PartFile::persist`] renamed it into place.
@@ -56,16 +75,56 @@ impl PartFile {
                 ));
             }
         }
+        Self::open_new(path, output).map_err(OpenError::into_anyhow)
+    }
+
+    /// Create a `.part` file with a name unique within the directory of `output`
+    /// and return it with its open file. Unlike [`PartFile::create`] it never
+    /// removes or reuses an existing file, so an unrelated file that happens
+    /// to carry the same name is left alone. The name does not depend on
+    /// `output`'s file name, so it cannot exceed the file system's name length
+    /// limit. Permissions are handled as in [`PartFile::create`].
+    pub(crate) fn create_unique(output: &Path) -> anyhow::Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // A name is only retried when another file already has it.
+        const MAX_ATTEMPTS: u32 = 1000;
+        for _ in 0..MAX_ATTEMPTS {
+            let name = format!(
+                ".sbk-{}-{}.part",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = output.with_file_name(name);
+            match Self::open_new(path, output) {
+                Ok(created) => return Ok(created),
+                Err(OpenError::Exists(_)) => continue,
+                Err(OpenError::Failed(e)) => return Err(e),
+            }
+        }
+        Err(anyhow::anyhow!(
+            "failed to find an unused temporary file name next to '{}'",
+            output.display()
+        ))
+    }
+
+    fn open_new(path: PathBuf, output: &Path) -> Result<(Self, File), OpenError> {
         let file = File::options()
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|e| {
-                anyhow::anyhow!("failed to create temporary file '{}': {e}", path.display())
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    OpenError::Exists(path.clone())
+                } else {
+                    OpenError::Failed(anyhow::anyhow!(
+                        "failed to create temporary file '{}': {e}",
+                        path.display()
+                    ))
+                }
             })?;
         let part = Self { path: Some(path) };
         // On failure `part` is dropped here and removes the `.part` file.
-        copy_existing_permissions(output, &file)?;
+        copy_existing_permissions(output, &file).map_err(OpenError::Failed)?;
         Ok((part, file))
     }
 
@@ -187,5 +246,73 @@ impl Drop for PartFile {
         if let Some(path) = &self.path {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn unique_part_files_next_to_one_output_get_distinct_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.bin");
+        let (a, _fa) = PartFile::create_unique(&output).unwrap();
+        let (b, _fb) = PartFile::create_unique(&output).unwrap();
+        assert_eq!(names(dir.path()).len(), 2);
+        drop((a, b));
+        assert!(names(dir.path()).is_empty(), "dropping removes the files");
+    }
+
+    #[test]
+    fn unique_part_file_never_touches_a_file_named_like_the_classic_part_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.bin");
+        std::fs::write(dir.path().join("out.bin.part"), b"unrelated").unwrap();
+        let (part, mut file) = PartFile::create_unique(&output).unwrap();
+        file.write_all(b"data").unwrap();
+        drop(file);
+        part.persist(&output).unwrap();
+        assert_eq!(std::fs::read(&output).unwrap(), b"data");
+        assert_eq!(
+            std::fs::read(dir.path().join("out.bin.part")).unwrap(),
+            b"unrelated"
+        );
+        assert_eq!(names(dir.path()), ["out.bin", "out.bin.part"]);
+    }
+
+    #[test]
+    fn unique_part_file_name_does_not_depend_on_the_output_name_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("n".repeat(250));
+        let (part, _file) = PartFile::create_unique(&output).unwrap();
+        drop(part);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unique_part_file_takes_the_permissions_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.bin");
+        std::fs::write(&output, b"old").unwrap();
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let (part, mut file) = PartFile::create_unique(&output).unwrap();
+        file.write_all(b"new").unwrap();
+        drop(file);
+        part.persist(&output).unwrap();
+        let mode = std::fs::metadata(&output).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(std::fs::read(&output).unwrap(), b"new");
     }
 }

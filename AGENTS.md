@@ -52,7 +52,7 @@ cargo run -- convert <input> [--format zip|tar.gz|tar.xz] [-o <file>]
 
 1. **Stage 1**: Read header + frame directory + index; glob-match entries against patterns; reject unsafe entry paths with `validate_entry_path()` (path traversal guard).
 2. **Stage 2**: Read compressed frame bytes for each unique `(group_id, frame_index)` needed (checksum-verify each) in batches of N threads; decompress each batch in parallel using the codec from the header. Decompression is bounded by the declared `frame_raw_sz` plus one byte to detect bombs.
-3. **Stage 3**: Interleaved with Stage 2: files are written as soon as all their frames are available (`slice_from_frames()` → group-specific `reconstruct_*()` → write file → restore mtime with `filetime`); frames are evicted once no unwritten file needs them (bounded memory). Zero-size entries are written before any frame work.
+3. **Stage 3**: RAW entries larger than one frame are streamed before the in-memory frame loop: frames are decompressed a batch at a time, appended to a temporary file (`PartFile::create_unique`) with an incremental checksum, and the file is renamed into place only after the checksum matches. Every other file is written as soon as all its frames are available (`slice_from_frames()` → group-specific `reconstruct_*()` → write file → restore mtime with `filetime`); frames are evicted once no unwritten file needs them. MCA, NBT, and JSON entries are rebuilt from their whole preprocessed stream, so their memory scales with the entry. Zero-size entries are written before the frame loop.
 
 `decompress.rs` is a thin wrapper that calls `extract` with `["**"]`.
 
@@ -97,7 +97,7 @@ MCA files that preprocess successfully are converted to MCAP (those that fail fa
 - Extraction sanity-checks compressed frame size (256 MiB limit) before allocating and bounds decompression to `frame_raw_sz + 1` bytes to detect decompression bombs.
 - Compression writes to a temp file in the output directory and atomically renames on success: a failed run never destroys an existing archive. The output path is skipped during enumeration if it lies inside `world_dir`.
 - Readers validate `frame_size_bytes` (nonzero, ≤ 1 GiB), reject frame directory entries with `frame_raw_sz > frame_size_bytes`, and validate index entries (group_id ≤ 3, no `stream_offset + stream_raw_size` overflow, range within the group's frame span).
-- Extraction processes frames in batches with eviction once no unwritten file needs them (bounded memory); zero-size entries are written before frame processing.
+- Extraction processes frames in batches with eviction once no unwritten file needs them. RAW entries larger than one frame never accumulate in memory: they are streamed and checksum-verified before publication. Entries of the other groups are bounded by their own preprocessed size. Zero-size entries are written before the frame loop.
 - Compression algorithm is selected via `--algorithm lzma2|zstd` (default: lzma2). The same algorithm is used for all frames and the index block. The `codec/` module provides a `Codec` trait with `Lzma2Codec` and `ZstdCodec`; callers build one `Box<dyn Codec>` and pass `&*codec` everywhere.
 
 ## Durable naming and documentation

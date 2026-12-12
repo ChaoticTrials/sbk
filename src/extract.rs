@@ -1,6 +1,8 @@
 use anyhow::Context;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use rayon::prelude::*;
 
-use crate::checksum::hash;
+use crate::checksum::{Hasher, hash};
 use crate::classify::Group;
 use crate::codec;
 use crate::display::escape_path;
@@ -16,11 +18,14 @@ use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::{open_archive, validate_counts};
 use crate::format::index::{
-    case_collision_warning, check_file_checksum, find_patterns, read_index, validate_entries,
-    validate_entry_path,
+    IndexEntry, case_collision_warning, check_file_checksum, check_streamed_checksum,
+    find_patterns, read_index, validate_entries, validate_entry_path,
 };
+use crate::part_file::PartFile;
 use crate::preprocess::{json::reconstruct_json, mca::reconstruct_mca, nbt::reconstruct_nbt};
-use crate::solid::extractor::slice_from_frames;
+use crate::solid::extractor::{
+    frame_slice_bounds, frame_span, incomplete_stream_error, slice_from_frames,
+};
 
 /// Converts milliseconds since the Unix epoch, which may be negative, to a
 /// `FileTime`. Floor division keeps the nanosecond part within 0..1_000_000_000
@@ -204,15 +209,29 @@ where
         return Ok(0);
     }
 
-    // Collect unique frames needed, with per-entry tracking and reference counts.
+    // A RAW entry larger than one frame is streamed to disk one batch of frames
+    // at a time and hashed as it is written, so extraction memory does not grow
+    // with its size. Every other entry is rebuilt in memory from cached frames:
+    // an entry of at most one frame spans at most two, and the MCA, NBT and JSON
+    // groups are reconstructed from their whole preprocessed stream.
+    let is_streamed =
+        |e: &IndexEntry| e.group_id == Group::Raw as u8 && e.stream_raw_size > frame_size;
+    let streamed_indices: Vec<usize> = matched
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| is_streamed(e))
+        .map(|(i, _)| i)
+        .collect();
+
+    // Collect unique frames needed by the in-memory entries, with per-entry
+    // tracking and reference counts.
     let mut frames_needed: Vec<HashSet<(u8, u32)>> = Vec::with_capacity(matched.len());
     let mut frame_refcount: HashMap<(u8, u32), usize> = HashMap::new();
 
     for entry in &matched {
         let mut needed: HashSet<(u8, u32)> = HashSet::new();
-        if entry.stream_raw_size > 0 {
-            let start = (entry.stream_offset / frame_size) as u32;
-            let end = ((entry.stream_offset + entry.stream_raw_size - 1) / frame_size) as u32;
+        if entry.stream_raw_size > 0 && !is_streamed(entry) {
+            let (start, end) = frame_span(entry.stream_offset, entry.stream_raw_size, frame_size);
             for fi in start..=end {
                 let key = (entry.group_id, fi);
                 needed.insert(key);
@@ -225,7 +244,16 @@ where
     let batch_size = threads.max(1);
     let mut unique_frames_sorted: Vec<(u8, u32)> = frame_refcount.keys().copied().collect();
     unique_frames_sorted.sort_unstable();
-    let total_frames = unique_frames_sorted.len();
+    // A frame shared by a streamed entry and a neighbor is read once for each.
+    let total_frames = unique_frames_sorted.len()
+        + streamed_indices
+            .iter()
+            .map(|&i| {
+                let e = &matched[i];
+                let (start, end) = frame_span(e.stream_offset, e.stream_raw_size, frame_size);
+                (end - start) as usize + 1
+            })
+            .sum::<usize>();
 
     let mp = if show_bars {
         MultiProgress::new()
@@ -253,11 +281,91 @@ where
     let total_files = matched.len();
     let completed = Arc::new(AtomicUsize::new(0));
     let created_dirs: Mutex<HashSet<PathBuf>> = Mutex::new(HashSet::new());
-    let mut frames_read: usize = 0;
+    let frames_read = Cell::new(0usize);
     let decode_count = AtomicUsize::new(0);
 
-    // Shared write logic for one matched entry (Phase C and the zero-size
-    // pre-pass below). `frames` holds the decompressed frames the entry needs.
+    // Reads one compressed frame and verifies its checksum.
+    let read_frame = |f: &mut File, (group_id, frame_idx): (u8, u32)| -> anyhow::Result<Vec<u8>> {
+        let group_frames = &frame_dir.groups[group_id as usize];
+        if frame_idx as usize >= group_frames.len() {
+            return Err(anyhow::anyhow!(
+                "frame index {} out of bounds for group {}",
+                frame_idx,
+                group_id
+            ));
+        }
+        let entry = &group_frames[frame_idx as usize];
+        // Sanity-check compressed size before allocating (guards against corrupt/malicious archives).
+        // 256 MiB is a generous upper bound; real compressed frames are typically far smaller.
+        const MAX_COMPRESSED_FRAME: u32 = 256 * 1024 * 1024;
+        if entry.frame_compressed_sz > MAX_COMPRESSED_FRAME {
+            return Err(anyhow::anyhow!(
+                "frame ({},{}) compressed size {} exceeds sanity limit",
+                group_id,
+                frame_idx,
+                entry.frame_compressed_sz
+            ));
+        }
+        let mut buf = vec![0u8; entry.frame_compressed_sz as usize];
+        f.seek(SeekFrom::Start(entry.frame_offset))?;
+        f.read_exact(&mut buf)?;
+        if hash(&buf) != entry.frame_checksum {
+            return Err(SbkError::FrameChecksumMismatch(frame_idx).into());
+        }
+        bar_decomp.inc(1);
+        frames_read.set(frames_read.get() + 1);
+        if !on_progress("decompress", frames_read.get(), total_frames) {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        Ok(buf)
+    };
+
+    // Decompresses a batch of frames in parallel, each bounded by its declared size.
+    let decompress_batch = |batch: &[((u8, u32), Vec<u8>)]| -> anyhow::Result<Vec<Vec<u8>>> {
+        batch
+            .par_iter()
+            .map(|(key, compressed)| {
+                let expected_raw_sz = frame_dir.groups[key.0 as usize][key.1 as usize].frame_raw_sz;
+                let raw = codec.decompress(compressed, expected_raw_sz).map_err(|e| {
+                    anyhow::anyhow!("frame ({},{}) decompression failed: {}", key.0, key.1, e)
+                })?;
+                bar_decode.inc(1);
+                let n = decode_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if !on_progress("decode", n, total_frames) {
+                    return Err(anyhow::anyhow!("cancelled"));
+                }
+                Ok(raw)
+            })
+            .collect()
+    };
+
+    let ensure_parent = |out_path: &Path| -> anyhow::Result<()> {
+        if let Some(parent) = out_path.parent() {
+            let needs_create = {
+                let dirs = created_dirs.lock().unwrap();
+                !dirs.contains(parent)
+            };
+            if needs_create {
+                std::fs::create_dir_all(parent)?;
+                let mut dirs = created_dirs.lock().unwrap();
+                dirs.insert(parent.to_path_buf());
+            }
+        }
+        Ok(())
+    };
+
+    let finish_entry = || -> anyhow::Result<()> {
+        bar_write.inc(1);
+        let n = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        if !on_progress("write", n, total_files) {
+            return Err(anyhow::anyhow!("cancelled"));
+        }
+        Ok(())
+    };
+
+    // Shared write logic for one in-memory matched entry (Phase C and the
+    // zero-size pre-pass below). `frames` holds the decompressed frames the
+    // entry needs.
     let write_entry = |i: usize, frames: &HashMap<(u8, u32), Vec<u8>>| -> anyhow::Result<()> {
         let entry = &matched[i];
         let preprocessed = slice_from_frames(
@@ -271,17 +379,7 @@ where
         // matches the checksum recorded at compress time.
         check_file_checksum(entry, &preprocessed)?;
         let out_path = output_dir.join(&entry.path);
-        if let Some(parent) = out_path.parent() {
-            let needs_create = {
-                let dirs = created_dirs.lock().unwrap();
-                !dirs.contains(parent)
-            };
-            if needs_create {
-                std::fs::create_dir_all(parent)?;
-                let mut dirs = created_dirs.lock().unwrap();
-                dirs.insert(parent.to_path_buf());
-            }
-        }
+        ensure_parent(&out_path)?;
         let group = Group::from_u8(entry.group_id)
             .ok_or_else(|| anyhow::anyhow!("unknown group_id {}", entry.group_id))?;
         match group {
@@ -291,12 +389,62 @@ where
             Group::Raw => std::fs::write(&out_path, &preprocessed)?,
         }
         restore_mtime(&out_path, entry.mtime_ms, warn_restore)?;
-        bar_write.inc(1);
-        let n = completed.fetch_add(1, Ordering::Relaxed) + 1;
-        if !on_progress("write", n, total_files) {
-            return Err(anyhow::anyhow!("cancelled"));
+        finish_entry()
+    };
+
+    // Writes one streamed entry: its frames are read and decompressed a batch at
+    // a time and appended to a temporary file next to the destination while the
+    // checksum is computed. The file is moved into place only after the checksum
+    // matches, so a failed or canceled extraction never leaves a partial or
+    // mismatching file at the destination.
+    let stream_entry = |f: &mut File, i: usize| -> anyhow::Result<()> {
+        let entry = &matched[i];
+        let out_path = output_dir.join(&entry.path);
+        ensure_parent(&out_path)?;
+        let span = frame_span(entry.stream_offset, entry.stream_raw_size, frame_size);
+        let (part, mut file) = PartFile::create_unique(&out_path)?;
+        let mut hasher = Hasher::new();
+        let mut written = 0u64;
+        let frame_indices: Vec<u32> = (span.0..=span.1).collect();
+        for chunk in frame_indices.chunks(batch_size) {
+            let mut batch: Vec<((u8, u32), Vec<u8>)> = Vec::with_capacity(chunk.len());
+            for &fi in chunk {
+                let key = (entry.group_id, fi);
+                batch.push((key, read_frame(f, key)?));
+            }
+            let raw_frames = decompress_batch(&batch)?;
+            drop(batch);
+            for (&fi, raw) in chunk.iter().zip(&raw_frames) {
+                let range = frame_slice_bounds(
+                    entry.group_id,
+                    fi,
+                    span,
+                    entry.stream_offset,
+                    entry.stream_raw_size,
+                    frame_size,
+                    raw.len(),
+                )?;
+                let bytes = &raw[range];
+                hasher.update(bytes);
+                file.write_all(bytes)?;
+                written += bytes.len() as u64;
+            }
         }
-        Ok(())
+        // A frame before the last one that is shorter than `frame_size` leaves
+        // the entry short without tripping the per-frame bounds above.
+        if written != entry.stream_raw_size {
+            return Err(incomplete_stream_error(
+                entry.group_id,
+                entry.stream_offset,
+                entry.stream_raw_size,
+                written,
+            ));
+        }
+        check_streamed_checksum(entry, hasher.finish())?;
+        drop(file);
+        part.persist(&out_path)?;
+        restore_mtime(&out_path, entry.mtime_ms, warn_restore)?;
+        finish_entry()
     };
 
     // Zero-size entries need no frames, so the frame loop below may never run
@@ -318,73 +466,24 @@ where
         entry_written[i] = true;
     }
 
+    for &i in &streamed_indices {
+        stream_entry(&mut f, i)?;
+        entry_written[i] = true;
+    }
+
     for chunk in unique_frames_sorted.chunks(batch_size) {
         // --- Phase A: read compressed bytes sequentially ---
         let mut batch_compressed: Vec<((u8, u32), Vec<u8>)> = Vec::with_capacity(chunk.len());
-        for &(group_id, frame_idx) in chunk {
-            let group_frames = &frame_dir.groups[group_id as usize];
-            if frame_idx as usize >= group_frames.len() {
-                return Err(anyhow::anyhow!(
-                    "frame index {} out of bounds for group {}",
-                    frame_idx,
-                    group_id
-                ));
-            }
-            let entry = &group_frames[frame_idx as usize];
-            // Sanity-check compressed size before allocating (guards against corrupt/malicious archives).
-            // 256 MiB is a generous upper bound; real compressed frames are typically far smaller.
-            const MAX_COMPRESSED_FRAME: u32 = 256 * 1024 * 1024;
-            if entry.frame_compressed_sz > MAX_COMPRESSED_FRAME {
-                return Err(anyhow::anyhow!(
-                    "frame ({},{}) compressed size {} exceeds sanity limit",
-                    group_id,
-                    frame_idx,
-                    entry.frame_compressed_sz
-                ));
-            }
-            let mut buf = vec![0u8; entry.frame_compressed_sz as usize];
-            f.seek(SeekFrom::Start(entry.frame_offset))?;
-            f.read_exact(&mut buf)?;
-            if hash(&buf) != entry.frame_checksum {
-                return Err(SbkError::FrameChecksumMismatch(frame_idx).into());
-            }
-            batch_compressed.push(((group_id, frame_idx), buf));
-            bar_decomp.inc(1);
-            frames_read += 1;
-            if !on_progress("decompress", frames_read, total_frames) {
-                return Err(anyhow::anyhow!("cancelled"));
-            }
+        for &key in chunk {
+            batch_compressed.push((key, read_frame(&mut f, key)?));
         }
 
         // --- Phase B: decompress batch in parallel ---
-        let batch_raw_sz: HashMap<(u8, u32), u32> = batch_compressed
-            .iter()
-            .map(|((gid, fi), _)| {
-                let sz = frame_dir.groups[*gid as usize][*fi as usize].frame_raw_sz;
-                ((*gid, *fi), sz)
-            })
-            .collect();
-
-        let batch_decompressed: Vec<((u8, u32), Vec<u8>)> = batch_compressed
-            .par_iter()
-            .map(|(key, compressed)| {
-                let expected_raw_sz = batch_raw_sz[key];
-                let raw = codec.decompress(compressed, expected_raw_sz).map_err(|e| {
-                    anyhow::anyhow!("frame ({},{}) decompression failed: {}", key.0, key.1, e)
-                })?;
-                bar_decode.inc(1);
-                let n = decode_count.fetch_add(1, Ordering::Relaxed) + 1;
-                if !on_progress("decode", n, total_frames) {
-                    return Err(anyhow::anyhow!("cancelled"));
-                }
-                Ok((*key, raw))
-            })
-            .collect::<anyhow::Result<_>>()?;
-
-        for (key, raw) in batch_decompressed {
-            decompressed_frames.insert(key, raw);
+        let batch_decompressed = decompress_batch(&batch_compressed)?;
+        for ((key, _), raw) in batch_compressed.iter().zip(batch_decompressed) {
+            decompressed_frames.insert(*key, raw);
         }
-        // batch_compressed drops here, freeing compressed bytes for this batch.
+        drop(batch_compressed);
 
         // --- Phase C: write every entry whose frames are now fully available ---
         let ready_indices: Vec<usize> = entry_written

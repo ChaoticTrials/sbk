@@ -568,14 +568,27 @@ Stage 2 [batched, parallel within each batch]   — frame decompression
   Collect all (group_id, frame_index) pairs from matched entries.
   Deduplicate. Frames are then processed in batches of N (= thread count):
   each batch's compressed bytes are read sequentially (checksum-verified),
-  then decompressed in parallel. Each unique frame is decompressed exactly
-  once.
+  then decompressed in parallel. Each unique frame needed by an entry that is
+  rebuilt in memory is decompressed exactly once. Streamed RAW entries (see
+  Stage 3) read their own frames instead.
 
-Stage 3 [parallel, per matched file]   — reconstruction and writing
-  Interleaved with Stage 2: as soon as every frame a file needs is
-  available, the file is reconstructed and written. Decompressed frames
-  are evicted from memory once no unwritten file still needs them, so
-  peak memory stays bounded regardless of archive size. For each entry:
+Stage 3 [streamed entries one at a time, others parallel per file]   — reconstruction and writing
+  A RAW entry larger than one frame (stream_raw_size > frame_size_bytes) is
+  streamed: after the zero-byte files and before the other entries, its frames are read,
+  checksum-verified and decompressed in batches of N, and each batch is
+  appended to a temporary file next to the destination while xxHash32 of the
+  entry is computed. Only one batch of frames is in memory at a time, however
+  large the entry is. The temporary file is renamed over the destination only
+  after file_checksum matches; on a mismatch, a failure or a cancellation it is
+  deleted and the destination is left as it was. A frame shared with a
+  neighboring entry is decompressed once for each of them.
+
+  All other entries are written as soon as every frame they need is
+  available. Decompressed frames are evicted from memory once no unwritten
+  file still needs them. An entry of at most one frame spans at most two
+  frames. MCA, NBT and JSON entries are reconstructed from their whole
+  preprocessed stream, so extracting one needs memory proportional to its
+  stream size, plus the reconstructed output. For each such entry:
     • Slice preprocessed bytes from the available frames via slice_from_frames().
     • Compare xxHash32 of the bytes with the entry's checksum (file_checksum for
       RAW, stream_checksum for MCA/NBT/JSON; none for version-1 MCA/NBT/JSON
@@ -584,6 +597,12 @@ Stage 3 [parallel, per matched file]   — reconstruction and writing
     • Create parent directories via a Mutex<HashSet<PathBuf>> cache.
     • Write output file.
     • Restore mtime with filetime::set_file_mtime.
+  Streamed entries also create their parent directories and restore mtime.
+
+  Streamed entries are processed one at a time, with the frames of each
+  batch decompressed in parallel. Peak memory is therefore O(N x FRAME_SIZE)
+  for RAW data, plus the stream and reconstructed copy of each of up to N
+  MCA, NBT or JSON entries being rebuilt at once.
 
 Stage 3a [parallel, per chunk within one MCA reconstruction]
   Inside reconstruct_mca(), zlib re-compression of all chunks is parallel.
@@ -593,7 +612,7 @@ Stage 3a [parallel, per chunk within one MCA reconstruction]
 
 - **File handles**: each thread writes to its own output file. No sharing.
 - **Directory creation**: `Mutex<HashSet<PathBuf>>` guards `create_dir_all`. Without this, concurrent threads may race creating the same parent directory.
-- **Frame cache**: decompressed frames live in a batch-scoped cache. Frames are added as their batch is decompressed and evicted as soon as no unwritten file references them, bounding peak memory to roughly one batch of frames plus in-flight reconstructions.
+- **Frame cache**: decompressed frames of entries that are rebuilt in memory live in a batch-scoped cache. Frames are added as their batch is decompressed and evicted as soon as no unwritten file references them, bounding peak memory to roughly one batch of frames plus in-flight reconstructions. Streamed RAW entries (§7.2, Stage 3) bypass the cache: each of their batches is written out and dropped.
 - **Skip counters**: files skipped by filters, unsupported names and vanished files are counted outside the parallel workers (during the single-threaded walk, and for files that vanish before they are read, while pass 2 drains results in order), so the counters need no synchronization.
 - **Progress bars**: `indicatif::ProgressBar` is `Send + Sync`. Clone the handle and call `.inc(1)` from any thread.
 - **Rayon nesting**: one global pool handles both outer (per-file) and inner (per-chunk) parallelism via work-stealing. No thread over-subscription occurs.
@@ -623,7 +642,7 @@ A file almost always fits within one 16 MiB frame. Two frames are needed only if
 
 ### 8.2 Multi-File Frame Deduplication
 
-Stage 2 of extraction collects all `(group_id, frame_index)` pairs from all matched entries, deduplicates them into a `HashSet`, then decompresses each unique frame exactly once in parallel. Extracting 800 MCA files that happen to land in 60 frames requires the same 60 decompressions as a full decompress.
+Stage 2 of extraction collects all `(group_id, frame_index)` pairs from all matched entries, deduplicates them into a `HashSet`, then decompresses each unique frame exactly once in parallel. (RAW entries larger than one frame are streamed instead and read their own frames; see §7.2.) Extracting 800 MCA files that happen to land in 60 frames requires the same 60 decompressions as a full decompress.
 
 ### 8.3 Glob Matching (Extraction)
 

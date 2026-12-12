@@ -35,14 +35,26 @@ pub struct IndexEntry {
 /// are checked against `stream_checksum` instead. Entries without one (version-1
 /// archives) have nothing to compare and pass.
 pub fn check_file_checksum(entry: &IndexEntry, stream: &[u8]) -> Result<(), SbkError> {
-    let expected = if entry.group_id == Group::Raw as u8 {
+    match expected_checksum(entry) {
+        Some(_) => check_streamed_checksum(entry, hash(stream)),
+        None => Ok(()),
+    }
+}
+
+/// Like [`check_file_checksum`], for a stream whose xxHash32 (`actual`) was
+/// computed while it was written out, so the bytes are no longer in memory.
+pub fn check_streamed_checksum(entry: &IndexEntry, actual: u32) -> Result<(), SbkError> {
+    match expected_checksum(entry) {
+        Some(sum) if actual != sum => Err(SbkError::FileChecksumMismatch(entry.path.clone())),
+        _ => Ok(()),
+    }
+}
+
+fn expected_checksum(entry: &IndexEntry) -> Option<u32> {
+    if entry.group_id == Group::Raw as u8 {
         Some(entry.file_checksum)
     } else {
         entry.stream_checksum
-    };
-    match expected {
-        Some(sum) if hash(stream) != sum => Err(SbkError::FileChecksumMismatch(entry.path.clone())),
-        _ => Ok(()),
     }
 }
 
@@ -847,6 +859,29 @@ mod tests {
             // Legacy (v1) entries carry nothing to compare for these groups.
             assert!(check_file_checksum(&sample(g, None), stream).is_ok());
         }
+    }
+
+    #[test]
+    fn streamed_checksum_check_applies_the_same_rules_as_the_buffered_check() {
+        let stream = b"bytes hashed while being written";
+        let actual = crate::checksum::hash(stream);
+        for g in 0u8..=3 {
+            let mut e = sample(g, Some(actual));
+            e.file_checksum = actual;
+            assert!(check_streamed_checksum(&e, actual).is_ok());
+            let mut wrong = e.clone();
+            wrong.file_checksum ^= 1;
+            wrong.stream_checksum = wrong.stream_checksum.map(|s| s ^ 1);
+            assert!(matches!(
+                check_streamed_checksum(&wrong, actual),
+                Err(SbkError::FileChecksumMismatch(_))
+            ));
+            assert_eq!(
+                check_streamed_checksum(&wrong, actual).is_err(),
+                check_file_checksum(&wrong, stream).is_err()
+            );
+        }
+        assert!(check_streamed_checksum(&sample(0, None), actual).is_ok());
     }
 
     #[test]
