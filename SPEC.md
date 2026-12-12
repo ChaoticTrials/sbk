@@ -550,7 +550,7 @@ Stage 3 [single-threaded, I/O bound]   — finalize
   6. Compute and write header_checksum.
 ```
 
-**Atomic output:** compression writes to a temporary file in the output directory and atomically renames it to the final path only after the archive is complete. A failed or interrupted run never destroys an existing archive at the output path. If the output path is a symlink, the temporary file is created next to the link's final target (a dangling link creates it) and renamed onto it, so the link stays in place and the file it points to is replaced; the "output inside world_dir" check uses that final path.
+**Atomic output:** compression writes to a temporary file in the output directory and atomically renames it to the final path only after the archive is complete. A failed or interrupted run never destroys an existing archive at the output path. The temporary file is synced to disk before the rename, and the output directory is synced after it on Unix (best effort), so a crash right after publication does not leave a truncated archive in place of the previous one. When the output replaces an existing regular file, the new archive takes over that file's permission bits (on Unix); a new output follows the umask. A leftover `.part` file from an interrupted run is removed and recreated, never reused or written through. If the output path is a symlink, the temporary file is created next to the link's final target (a dangling link creates it) and renamed onto it, so the link stays in place and the file it points to is replaced; the "output inside world_dir" check uses that final path.
 
 ### 7.2 Decompression / Extraction Thread Pipeline
 
@@ -719,6 +719,7 @@ NOTES:
     partial file. If the output is a symlink, the .part file is created next to the link's final
     target and renamed onto it, so the link stays in place. An existing output that is not a
     regular file (/dev/null, a FIFO) cannot be replaced atomically and is written to directly.
+    An existing regular output keeps its permission bits (on Unix); a new output follows the umask.
     other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress,
     so entries it cannot store (symlinks, names containing a backslash, bytes that are not
     valid UTF-8, or paths longer than 65535 bytes) are skipped with a warning.

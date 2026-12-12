@@ -5,6 +5,11 @@
 //! destroys a pre-existing file at the output path. The `.part` file lives in
 //! the output's directory so the rename stays on one filesystem.
 //!
+//! The finished file is synced to disk before the rename, so a crash right
+//! after publication cannot leave a truncated archive in place of a good
+//! previous one. When the output replaces an existing regular file, the new
+//! file takes over that file's permission bits.
+//!
 //! An output path that is a symlink is resolved first ([`resolve_symlinks`]),
 //! so the link stays in place and the file it points to is replaced, as a
 //! direct write through the link would.
@@ -20,10 +25,16 @@ pub(crate) struct PartFile {
 }
 
 impl PartFile {
-    /// Create (or truncate) `<output>.part` and return it with its open file.
+    /// Create `<output>.part`, replacing any leftover one, and return it with
+    /// its open file.
     ///
-    /// A plain file is used instead of `tempfile::NamedTempFile` so the
-    /// archive's permissions follow the umask rather than being 0600.
+    /// A plain file is used instead of `tempfile::NamedTempFile` so a new
+    /// output's permissions follow the umask rather than being 0600. When
+    /// `output` is an existing regular file, its permission bits are applied
+    /// to the `.part` file before any data is written, so replacing a
+    /// restricted archive does not widen its access. `output` must already be
+    /// resolved through [`resolve_symlinks`], so the bits come from the file
+    /// that is actually replaced.
     pub(crate) fn create(output: &Path) -> anyhow::Result<(Self, File)> {
         let mut name = output
             .file_name()
@@ -31,19 +42,49 @@ impl PartFile {
             .to_os_string();
         name.push(".part");
         let path = output.with_file_name(name);
-        let file = File::create(&path).map_err(|e| {
-            anyhow::anyhow!("failed to create temporary file '{}': {e}", path.display())
-        })?;
-        Ok((Self { path: Some(path) }, file))
+        // A `.part` file left by an interrupted run may be read-only (it
+        // inherits the mode of the output it was meant to replace) or a
+        // symlink. It is removed rather than reopened, so it can neither block
+        // this run nor redirect the write to another file.
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "failed to remove leftover temporary file '{}': {e}",
+                    path.display()
+                ));
+            }
+        }
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| {
+                anyhow::anyhow!("failed to create temporary file '{}': {e}", path.display())
+            })?;
+        let part = Self { path: Some(path) };
+        // On failure `part` is dropped here and removes the `.part` file.
+        copy_existing_permissions(output, &file)?;
+        Ok((part, file))
     }
 
-    /// Rename the finished `.part` file to `output`, replacing any file there.
-    /// The caller must have closed its handle to the file. If the rename
-    /// fails, the `.part` file is deleted and `output` is left untouched.
+    /// Sync the finished `.part` file to disk, then rename it to `output`,
+    /// replacing any file there. The caller must have flushed and closed its
+    /// handle to the file. If the sync or the rename fails, the `.part` file
+    /// is deleted and `output` is left untouched.
     pub(crate) fn persist(mut self, output: &Path) -> anyhow::Result<()> {
-        if let Some(path) = self.path.take()
-            && let Err(e) = std::fs::rename(&path, output)
-        {
+        let Some(path) = self.path.take() else {
+            return Ok(());
+        };
+        if let Err(e) = sync_file(&path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(anyhow::anyhow!(
+                "failed to write '{}' to disk: {e}",
+                path.display()
+            ));
+        }
+        if let Err(e) = std::fs::rename(&path, output) {
             let _ = std::fs::remove_file(&path);
             return Err(anyhow::anyhow!(
                 "failed to move '{}' into place as '{}': {e}",
@@ -51,8 +92,66 @@ impl PartFile {
                 output.display()
             ));
         }
+        sync_parent_directory(output);
         Ok(())
     }
+}
+
+/// Flush the file's data and metadata to stable storage. `File::flush` does
+/// not do this, and a rename can reach the disk before the file's contents do.
+fn sync_file(path: &Path) -> std::io::Result<()> {
+    // Unix syncs through a read-only handle, which also works when the file
+    // carries a read-only mode copied from the output it replaces.
+    #[cfg(unix)]
+    let file = File::open(path)?;
+    // Windows requires write access to flush a file. Nothing is written and
+    // the file is not truncated.
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.sync_all()
+}
+
+/// Persist the rename itself by syncing the directory that holds `output`.
+///
+/// This is best effort: the archive is already complete and in place, and
+/// not every platform or filesystem can sync a directory, so a failure here
+/// is not reported as a failed run.
+#[cfg(unix)]
+fn sync_parent_directory(output: &Path) {
+    let dir = match output.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_directory(_output: &Path) {}
+
+/// Give `part` the permission bits of `output` when `output` is an existing
+/// regular file. A missing output, or one that is not a regular file, leaves
+/// the umask-derived permissions of the new file as they are.
+#[cfg(unix)]
+fn copy_existing_permissions(output: &Path, part: &File) -> anyhow::Result<()> {
+    let Ok(meta) = std::fs::metadata(output) else {
+        return Ok(());
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    part.set_permissions(meta.permissions()).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to copy the permissions of '{}' to the new archive: {e}",
+            output.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn copy_existing_permissions(_output: &Path, _part: &File) -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Follow a chain of symlinks starting at `path` to the path it finally

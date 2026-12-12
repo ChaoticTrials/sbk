@@ -662,8 +662,8 @@ where
     };
     write_header(&mut out, &header)?;
 
-    // Atomically move the finished archive into place. Until this point a
-    // pre-existing file at the output path is untouched.
+    // Sync the finished archive and atomically move it into place. Until this
+    // point a pre-existing file at the output path is untouched.
     out.flush()?;
     drop(out);
     part_file.persist(&output)?;
