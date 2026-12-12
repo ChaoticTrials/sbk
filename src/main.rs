@@ -185,7 +185,7 @@ fn run() -> anyhow::Result<()> {
                 PathBuf::from(stem)
             });
             let t = Instant::now();
-            sbk::decompress::decompress(&archive, &output, threads)?;
+            sbk::decompress::decompress_with_quiet(&archive, &output, threads, quiet)?;
             if !quiet {
                 println!("Done in {:.2}s.", t.elapsed().as_secs_f64());
             }
@@ -200,7 +200,7 @@ fn run() -> anyhow::Result<()> {
         } => {
             let output = output.unwrap_or_else(|| PathBuf::from("."));
             let t = Instant::now();
-            let n = sbk::extract::extract(&archive, &patterns, &output, threads)?;
+            let n = sbk::extract::extract_with_quiet(&archive, &patterns, &output, threads, quiet)?;
             if !quiet {
                 println!(
                     "Extracted {} file(s) in {:.2}s.",

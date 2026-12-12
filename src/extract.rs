@@ -35,16 +35,19 @@ fn file_time_from_unix_ms(mtime_ms: i64) -> filetime::FileTime {
 /// platform cannot represent (a hostile or foreign archive can store any `i64`)
 /// is reported and skipped: the file contents are already verified and written,
 /// and failing here would drop every file that has not been extracted yet. Other
-/// failures, such as a permission error, still abort the extraction.
-fn restore_mtime(path: &Path, mtime_ms: i64) -> anyhow::Result<()> {
+/// failures, such as a permission error, still abort the extraction. `warn`
+/// controls only whether the skipped timestamp is reported.
+fn restore_mtime(path: &Path, mtime_ms: i64, warn: bool) -> anyhow::Result<()> {
     match filetime::set_file_mtime(path, file_time_from_unix_ms(mtime_ms)) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-            eprintln!(
-                "Warning: could not restore the modification time of {} ({} ms is out of range for this system)",
-                path.display(),
-                mtime_ms
-            );
+            if warn {
+                eprintln!(
+                    "Warning: could not restore the modification time of {} ({} ms is out of range for this system)",
+                    path.display(),
+                    mtime_ms
+                );
+            }
             Ok(())
         }
         Err(e) => Err(e).with_context(|| {
@@ -56,13 +59,49 @@ fn restore_mtime(path: &Path, mtime_ms: i64) -> anyhow::Result<()> {
     }
 }
 
+/// How an extraction reports on itself. Errors are always returned to the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reporting {
+    /// Command-line use: progress bars and every non-fatal warning on stderr.
+    Console,
+    /// No progress bars and no warnings.
+    Quiet,
+    /// Progress goes to the caller's callback; only the warnings that concern the
+    /// restored files (not the archive's naming) are printed.
+    Callback,
+}
+
 pub fn extract(
     archive: &Path,
     patterns: &[String],
     output_dir: &Path,
     threads: usize,
 ) -> anyhow::Result<u64> {
-    extract_impl(archive, patterns, output_dir, threads, |_, _, _| true, true)
+    extract_with_quiet(archive, patterns, output_dir, threads, false)
+}
+
+/// Like [`extract`], and with `quiet` set suppresses the progress bars and the
+/// non-fatal warnings. Errors are still returned.
+pub fn extract_with_quiet(
+    archive: &Path,
+    patterns: &[String],
+    output_dir: &Path,
+    threads: usize,
+    quiet: bool,
+) -> anyhow::Result<u64> {
+    let reporting = if quiet {
+        Reporting::Quiet
+    } else {
+        Reporting::Console
+    };
+    extract_impl(
+        archive,
+        patterns,
+        output_dir,
+        threads,
+        |_, _, _| true,
+        reporting,
+    )
 }
 
 /// Extraction with a progress callback for GUI use.
@@ -78,7 +117,14 @@ pub fn extract_with_progress<F>(
 where
     F: Fn(&str, usize, usize) -> bool + Send + Sync,
 {
-    extract_impl(archive, patterns, output_dir, threads, on_progress, false)
+    extract_impl(
+        archive,
+        patterns,
+        output_dir,
+        threads,
+        on_progress,
+        Reporting::Callback,
+    )
 }
 
 fn extract_impl<F>(
@@ -87,11 +133,13 @@ fn extract_impl<F>(
     output_dir: &Path,
     threads: usize,
     on_progress: F,
-    show_bars: bool,
+    reporting: Reporting,
 ) -> anyhow::Result<u64>
 where
     F: Fn(&str, usize, usize) -> bool + Send + Sync,
 {
+    let show_bars = reporting == Reporting::Console;
+    let warn_restore = reporting != Reporting::Quiet;
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global()
@@ -237,7 +285,7 @@ where
             Group::Json => reconstruct_json(&preprocessed, &out_path)?,
             Group::Raw => std::fs::write(&out_path, &preprocessed)?,
         }
-        restore_mtime(&out_path, entry.mtime_ms)?;
+        restore_mtime(&out_path, entry.mtime_ms, warn_restore)?;
         bar_write.inc(1);
         let n = completed.fetch_add(1, Ordering::Relaxed) + 1;
         if !on_progress("write", n, total_files) {
@@ -409,7 +457,7 @@ mod tests {
         let f = dir.path().join("f.txt");
         std::fs::write(&f, b"x").unwrap();
         for ms in [i64::MIN, i64::MAX] {
-            restore_mtime(&f, ms).unwrap();
+            restore_mtime(&f, ms, true).unwrap();
         }
     }
 }

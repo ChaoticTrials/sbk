@@ -129,7 +129,8 @@ pub enum Commands {
         #[arg(short, long, value_name = "N", default_value_t = default_threads(),
               value_parser = parse_threads)]
         threads: usize,
-        /// Suppress all output
+        /// Suppress progress bars, summary, and non-fatal warnings.
+        /// Errors are still printed and set a non-zero exit status.
         #[arg(short, long)]
         quiet: bool,
     },
@@ -147,7 +148,8 @@ pub enum Commands {
         #[arg(short, long, value_name = "N", default_value_t = default_threads(),
               value_parser = parse_threads)]
         threads: usize,
-        /// Suppress all output
+        /// Suppress progress bars, summary, and non-fatal warnings.
+        /// Errors are still printed and set a non-zero exit status.
         #[arg(short, long)]
         quiet: bool,
     },
