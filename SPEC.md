@@ -720,7 +720,10 @@ NOTES:
     target and renamed onto it, so the link stays in place. An existing output that is not a
     regular file (/dev/null, a FIFO) cannot be replaced atomically and is written to directly.
     An existing regular output keeps its permission bits (on Unix); a new output follows the umask.
-    other → SBK: extracts to a temp dir, then compresses with the same pipeline as sbk compress,
+    other → SBK: extracts to a temporary directory in the output's directory (for a symlinked
+    output, the directory of the link's final target), never the system temporary directory,
+    so only the output drive needs free space. The directory is removed on success and on
+    failure. The input is then compressed with the same pipeline as sbk compress,
     so entries it cannot store (symlinks, names containing a backslash, bytes that are not
     valid UTF-8, or paths longer than 65535 bytes) are skipped with a warning.
     SBK → zip stores each entry's mtime in an Info-ZIP extended timestamp field (header ID

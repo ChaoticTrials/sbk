@@ -67,8 +67,11 @@ pub fn detect_format(path: &Path) -> Option<ConvertFormat> {
 
 /// Convert a zip/tar.gz/tar.xz archive to an SBK archive.
 ///
-/// The input archive is extracted into a temporary directory, then compressed
-/// with `sbk compress`. Returns the number of files written (always 0 — cosmetic).
+/// The input archive is extracted into a temporary directory next to the
+/// output, so the conversion needs free space only on the drive that receives
+/// the archive, then compressed with `sbk compress`. The directory is removed
+/// when the conversion ends, whether it succeeds or fails. Returns the number
+/// of files written (always 0, cosmetic).
 pub fn convert_to_sbk(
     archive: &Path,
     output: &Path,
@@ -77,8 +80,7 @@ pub fn convert_to_sbk(
     level: u32,
     algorithm: crate::format::header::Algorithm,
 ) -> anyhow::Result<u64> {
-    let temp_dir = tempfile::TempDir::new()
-        .with_context(|| "failed to create temporary directory for extraction")?;
+    let temp_dir = create_staging_dir(output)?;
 
     match from_format {
         ConvertFormat::Zip => {
@@ -152,6 +154,34 @@ pub fn convert_to_sbk(
     crate::compress::compress(temp_dir.path(), &opts)?;
 
     Ok(0)
+}
+
+/// Create the directory the input archive is extracted into, next to the file
+/// the output archive will be written to.
+///
+/// It sits in the same directory as the output's `.part` file, so the
+/// conversion competes for space only with the archive itself and never with
+/// the system temporary directory, which is often a small tmpfs. For a
+/// symlinked output that is the directory of the link's final target, as for
+/// the `.part` file. The directory is deleted on drop. It is a sibling of the
+/// output, never an ancestor, so the compression walk cannot reach the output
+/// from it.
+fn create_staging_dir(output: &Path) -> anyhow::Result<tempfile::TempDir> {
+    let destination = resolve_symlinks(output)?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tempfile::Builder::new()
+        .prefix(".sbk-convert-")
+        .tempdir_in(parent)
+        .with_context(|| {
+            format!(
+                "failed to create a temporary directory for extraction in '{}', next to the output '{}'",
+                parent.display(),
+                output.display()
+            )
+        })
 }
 
 /// Unpack every entry of `tar` below `dst`, failing on any entry that cannot
