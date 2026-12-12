@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use crate::display::escape_control_chars;
 use crate::format::index::IndexEntry;
 
@@ -88,14 +90,15 @@ fn sort_tree(node: &mut TreeNode) {
     }
 }
 
-pub(crate) fn print(root: &TreeNode, world_name: &str) {
-    println!("{}/", escape_control_chars(world_name));
+pub(crate) fn print(out: &mut impl Write, root: &TreeNode, world_name: &str) -> io::Result<()> {
+    writeln!(out, "{}/", escape_control_chars(world_name))?;
     if let TreeNode::Dir { children, .. } = root {
-        print_children(children, "");
+        print_children(out, children, "")?;
     }
+    Ok(())
 }
 
-fn print_children(children: &[TreeNode], prefix: &str) {
+fn print_children(out: &mut impl Write, children: &[TreeNode], prefix: &str) -> io::Result<()> {
     for (i, node) in children.iter().enumerate() {
         let is_last = i == children.len() - 1;
         let connector = if is_last { "└── " } else { "├── " };
@@ -103,8 +106,14 @@ fn print_children(children: &[TreeNode], prefix: &str) {
 
         match node {
             TreeNode::Dir { name, children } => {
-                println!("{}{}{}/", prefix, connector, escape_control_chars(name));
-                print_children(children, &format!("{}{}", prefix, extension));
+                writeln!(
+                    out,
+                    "{}{}{}/",
+                    prefix,
+                    connector,
+                    escape_control_chars(name)
+                )?;
+                print_children(out, children, &format!("{}{}", prefix, extension))?;
             }
             TreeNode::File {
                 name,
@@ -113,17 +122,19 @@ fn print_children(children: &[TreeNode], prefix: &str) {
             } => {
                 let group_str = group_label(*group_id);
                 let size_str = human_size(*original_size);
-                println!(
+                writeln!(
+                    out,
                     "{}{}{:<40} {:<4}  {:>8}",
                     prefix,
                     connector,
                     escape_control_chars(name),
                     group_str,
                     size_str
-                );
+                )?;
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn human_size(bytes: u64) -> String {
