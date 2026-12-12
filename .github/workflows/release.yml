@@ -3,38 +3,60 @@ name: Build and publish release
 on:
   push:
     tags:
-      - '*'
+      - "*"
+
+permissions:
+  contents: read
 
 jobs:
-  build-linux:
+  check-tag:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the tag against the crate version
+        run: |
+          set -eu
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sbk") | .version')
+          if [ "${GITHUB_REF_NAME#v}" != "${version}" ]; then
+            echo "ERROR: tag ${GITHUB_REF_NAME} does not match the crate version ${version}." >&2
+            echo "Bump the version in Cargo.toml, or tag ${version}." >&2
+            exit 1
+          fi
+          echo "Releasing ${GITHUB_REF_NAME} from crate version ${version}"
+
+  build-linux:
+    needs: check-tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@v2
 
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y --no-install-recommends musl-tools
 
       - name: Install cargo-deb and cross
-        run: cargo install cargo-deb cross
+        run: cargo install --locked cargo-deb cross
 
       - name: Build x86_64 .deb
         run: |
-          cargo build --release --target x86_64-unknown-linux-musl
+          cargo build --release --locked --target x86_64-unknown-linux-musl
           cargo deb --target x86_64-unknown-linux-musl --no-build --no-strip
 
       - name: Build aarch64 .deb
         run: |
-          cross build --release --target aarch64-unknown-linux-musl
+          cross build --release --locked --target aarch64-unknown-linux-musl
           cargo deb --target aarch64-unknown-linux-musl --no-build --no-strip
 
       - name: Stage .deb files
@@ -43,44 +65,58 @@ jobs:
           cp target/x86_64-unknown-linux-musl/debian/*.deb staging/
           cp target/aarch64-unknown-linux-musl/debian/*.deb staging/
 
-      - uses: actions/upload-artifact@v4
+      - name: Keep the packages for the publish jobs
+        uses: actions/upload-artifact@v7
         with:
           name: deb-packages
           path: staging/*.deb
+          if-no-files-found: error
+          retention-days: 1
 
   build-windows:
+    needs: check-tag
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@v2
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
-      - uses: actions/upload-artifact@v4
+      - name: Keep the binary for the publish job
+        uses: actions/upload-artifact@v7
         with:
           name: windows-binary
           path: target/release/sbk.exe
+          if-no-files-found: error
+          retention-days: 1
 
   build-macos:
+    needs: check-tag
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-apple-darwin,aarch64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@v2
 
       - name: Build x86_64
-        run: cargo build --release --target x86_64-apple-darwin
+        run: cargo build --release --locked --target x86_64-apple-darwin
 
       - name: Build aarch64
-        run: cargo build --release --target aarch64-apple-darwin
+        run: cargo build --release --locked --target aarch64-apple-darwin
 
       - name: Create universal binary
         run: |
@@ -90,23 +126,31 @@ jobs:
             -output sbk
           tar -czf sbk-macos-universal.tar.gz sbk
 
-      - uses: actions/upload-artifact@v4
+      - name: Keep the archive for the publish job
+        uses: actions/upload-artifact@v7
         with:
           name: macos-binary
           path: sbk-macos-universal.tar.gz
+          if-no-files-found: error
+          retention-days: 1
 
   publish-crates:
     needs: [build-linux, build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache cargo registry and target dir
+        uses: Swatinem/rust-cache@v2
 
       - name: Publish to crates.io
-        run: cargo publish --token ${{ secrets.CRATES_IO_TOKEN }} || echo "Already published, skipping."
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: cargo publish --locked || echo "Already published, skipping."
 
   publish:
     needs: [build-linux, build-windows, build-macos]
@@ -114,82 +158,141 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
+      - name: Collect every platform's artifacts
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
-      - name: Rename Windows binary
-        run: cp artifacts/windows-binary/sbk.exe sbk-${{ github.ref_name }}-windows-x86_64.exe
-
-      - name: Rename macOS archive
-        run: cp artifacts/macos-binary/sbk-macos-universal.tar.gz sbk-${{ github.ref_name }}-macos-universal.tar.gz
+      - name: Name the platform binaries after the release
+        run: |
+          set -eu
+          cp artifacts/windows-binary/sbk.exe "sbk-${GITHUB_REF_NAME}-windows-x86_64.exe"
+          cp artifacts/macos-binary/sbk-macos-universal.tar.gz "sbk-${GITHUB_REF_NAME}-macos-universal.tar.gz"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             artifacts/deb-packages/*.deb
             sbk-${{ github.ref_name }}-windows-x86_64.exe
             sbk-${{ github.ref_name }}-macos-universal.tar.gz
 
-      - name: Checkout package-repo
-        uses: actions/checkout@v4
+  package-repo:
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the package repository
+        uses: actions/checkout@v7
         with:
           repository: ChaoticTrials/package-repo
           token: ${{ secrets.PACKAGE_REPO_TOKEN }}
           path: package-repo
 
-      - name: Install aptly
+      - name: Install the repository tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y aptly gnupg
+          sudo apt-get install -y --no-install-recommends aptly gnupg
 
-      - name: Import GPG key
+      - name: Import the signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
         run: |
+          set -eu
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "ERROR: the GPG_PRIVATE_KEY secret is empty or not set." >&2
+            echo "An unsigned repository is one every user has to override a" >&2
+            echo "security check to use, so this refuses rather than publishing one." >&2
+            exit 1
+          fi
           mkdir -p ~/.gnupg
           chmod 700 ~/.gnupg
+          # Loopback pinentry because there is no terminal to prompt on.
           echo "pinentry-mode loopback" >> ~/.gnupg/gpg.conf
           echo "allow-loopback-pinentry" >> ~/.gnupg/gpg-agent.conf
           gpgconf --kill gpg-agent
-          echo "${{ secrets.GPG_PRIVATE_KEY }}" | gpg --batch --import
+          printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
 
-      - name: Build apt repo with aptly
+      - name: Download the packages from the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -eu
+          gh release download "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" --pattern '*.deb' --dir debs
+          # A release that somehow carries no package would otherwise publish an
+          # unchanged repository and report success. Every architecture the
+          # release builds has to be there, because a repository that silently
+          # dropped one serves upgrades to some machines and not others.
+          for arch in amd64 arm64; do
+            ls debs/*_"${arch}".deb >/dev/null ||
+              { echo "ERROR: the release carries no ${arch} .deb." >&2; exit 1; }
+          done
+          ls -l debs
+
+      - name: Add the packages and publish the apt repository
+        env:
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -eu
           mkdir -p package-repo/public
+          # The endpoint name is part of the key aptly stores a published
+          # distribution under in package-repo/.aptly, so it has to stay
+          # `apt-repo` or the existing publication is no longer found.
           cat > ~/.aptly.conf <<EOF
           {
-            "rootDir": "$GITHUB_WORKSPACE/package-repo/.aptly",
+            "rootDir": "${GITHUB_WORKSPACE}/package-repo/.aptly",
             "FileSystemPublishEndpoints": {
               "apt-repo": {
-                "rootDir": "$GITHUB_WORKSPACE/package-repo/public",
+                "rootDir": "${GITHUB_WORKSPACE}/package-repo/public",
                 "linkMethod": "copy"
               }
             }
           }
           EOF
+
+          # The repository is shared with the organization's other projects, so
+          # it may already exist and already hold packages. Creating it is the
+          # first-run case rather than the normal one.
           aptly repo create -distribution=stable -component=main packages 2>/dev/null || true
-          aptly repo add packages artifacts/deb-packages/*.deb
+          aptly repo add packages debs/*.deb
+
+          # Publishing a distribution that is already published is an update,
+          # not a second publish. Which one applies depends on the state of a
+          # repository this job does not own, so it tries the first and falls
+          # back to the second.
+          #
+          # `-architectures` is recorded when a distribution is first published
+          # and `publish update` cannot change it, so a repository published
+          # without arm64 needs a one-time `aptly publish drop stable` by a
+          # maintainer before arm64 packages reach anyone.
           aptly publish repo \
-            -gpg-key=${{ secrets.GPG_KEY_ID }} \
-            -passphrase="${{ secrets.GPG_PASSPHRASE }}" \
+            -gpg-key="${GPG_KEY_ID}" \
+            -passphrase="${GPG_PASSPHRASE}" \
             -architectures=amd64,arm64 \
             -distribution=stable \
             packages \
             filesystem:apt-repo:deb 2>/dev/null || \
           aptly publish update \
-            -gpg-key=${{ secrets.GPG_KEY_ID }} \
-            -passphrase="${{ secrets.GPG_PASSPHRASE }}" \
+            -gpg-key="${GPG_KEY_ID}" \
+            -passphrase="${GPG_PASSPHRASE}" \
             stable \
             filesystem:apt-repo:deb
 
-      - name: Commit and push updated package-repo
+      - name: Commit the updated repository
         working-directory: package-repo
         run: |
+          set -eu
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "Release sbk ${{ github.ref_name }}"
+          # A re-run of the same tag adds packages the repository already has,
+          # which leaves nothing to commit. That is a success, not a failure.
+          if git diff --cached --quiet; then
+            echo "The package repository already carries this release."
+            exit 0
+          fi
+          git commit -m "Release sbk ${GITHUB_REF_NAME}"
           git push
