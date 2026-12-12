@@ -45,11 +45,6 @@ pub fn check_file_checksum(entry: &IndexEntry, stream: &[u8]) -> Result<(), SbkE
     }
 }
 
-/// Whether `check_file_checksum` has anything to compare for this entry.
-pub fn has_checkable_checksum(entry: &IndexEntry) -> bool {
-    entry.group_id == Group::Raw as u8 || entry.stream_checksum.is_some()
-}
-
 /// Serialize all index entries and write as a compressed stream.
 /// Entries are written in the order provided (caller must sort by path first).
 /// `format_version` selects the entry layout: version 2 appends `stream_checksum`,

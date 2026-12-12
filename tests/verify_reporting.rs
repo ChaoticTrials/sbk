@@ -132,3 +132,66 @@ fn verify_reports_every_corrupted_frame_not_only_the_first() {
         "every corrupted frame must be named: {stderr:?}"
     );
 }
+
+/// Format-version-1 archive (no per-stream checksums) whose only frames belong to
+/// the MCA group, so no entry in it has a checksum that verify could compare.
+fn legacy_archive_with_mca_frame_only() -> (TempDir, PathBuf) {
+    let tmp = tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcap_v1_region.sbk");
+    let archive = tmp.path().join("legacy.sbk");
+    fs::copy(&fixture, &archive).unwrap();
+    (tmp, archive)
+}
+
+/// Declare one byte more than the frame really decompresses to. The frame
+/// checksum covers the compressed bytes, so it stays valid.
+fn raise_declared_frame_size(archive: &Path, group: usize, frame: usize) {
+    let mut f = File::open(archive).unwrap();
+    let header = read_header(&mut f).unwrap();
+    drop(f);
+    let dir = read_frame_directory(archive);
+    // frame_count: u32 per group, then 20 bytes per frame (offset u64,
+    // compressed_sz u32, raw_sz u32, checksum u32).
+    let preceding: usize = (0..group).map(|g| dir.groups[g].len() * 20).sum();
+    let raw_sz_pos =
+        header.frame_dir_offset + ((group + 1) * 4 + preceding + frame * 20 + 12) as u64;
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(archive)
+        .unwrap();
+    let mut raw = [0u8; 4];
+    f.seek(SeekFrom::Start(raw_sz_pos)).unwrap();
+    f.read_exact(&mut raw).unwrap();
+    let raised = u32::from_le_bytes(raw) + 1;
+    f.seek(SeekFrom::Start(raw_sz_pos)).unwrap();
+    f.write_all(&raised.to_le_bytes()).unwrap();
+}
+
+#[test]
+fn verify_fails_when_a_frame_without_checkable_entries_does_not_decompress_cleanly() {
+    let (_tmp, archive) = legacy_archive_with_mca_frame_only();
+    assert_eq!(
+        run_verify(&archive).status.code(),
+        Some(0),
+        "the unmodified legacy archive must verify"
+    );
+    assert!(
+        !read_frame_directory(&archive).groups[0].is_empty(),
+        "fixture must hold an MCA frame (group 0)"
+    );
+    raise_declared_frame_size(&archive, 0, 0);
+
+    let out = run_verify(&archive);
+
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("decompress"),
+        "stderr must say the frame failed to decompress: {stderr:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("verified"),
+        "a failed run must not claim success"
+    );
+}

@@ -7,9 +7,7 @@ use crate::codec;
 use crate::convert::load_frame_batch;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::{open_archive, validate_counts};
-use crate::format::index::{
-    check_file_checksum, has_checkable_checksum, read_index, validate_entries,
-};
+use crate::format::index::{check_file_checksum, read_index, validate_entries};
 use crate::solid::extractor::slice_from_frames;
 use std::collections::HashMap;
 
@@ -28,8 +26,10 @@ const GROUP_NAMES: [&str; 4] = ["MCA", "NBT", "JSON", "RAW"];
 /// `RAW` files are compared with the checksum of the original (they are restored
 /// byte-identically); MCA, NBT and JSON files with the checksum of their
 /// preprocessed stream. Archives of format version 1 do not store the latter, so
-/// only their `RAW` files can be checked. Doing this means decompressing the
-/// groups, which is why it runs after the cheaper frame checks.
+/// only their `RAW` files can be compared, but every frame an entry refers to is
+/// still decompressed, so a frame that does not decompress to its declared size is
+/// reported just as `extract` would. Doing this means decompressing the groups,
+/// which is why it runs after the cheaper frame checks.
 ///
 /// Frames are read sequentially in batches of `threads` and hashed in
 /// parallel, so peak memory usage is bounded by one batch of compressed
@@ -112,26 +112,24 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
 
     // Per-file checksums.
     validate_entries(&entries, &frame_dir, header.frame_size_bytes)?;
-    let mut checkable: Vec<_> = entries
-        .iter()
-        .filter(|e| has_checkable_checksum(e))
-        .collect();
-    checkable.sort_by_key(|e| (e.group_id, e.stream_offset));
+    let mut ordered: Vec<_> = entries.iter().collect();
+    ordered.sort_by_key(|e| (e.group_id, e.stream_offset));
     verify_file_checksums(
         &mut f,
         &frame_dir,
         &*codec,
         header.frame_size_bytes,
-        &checkable,
+        &ordered,
         batch_size,
     )
 }
 
 /// Decompress the groups once, in stream order, and compare every entry's stream
-/// with the checksum stored in the index (see `check_file_checksum`). `entries` must
-/// be sorted by `(group_id, stream_offset)`. Frames are loaded in batches and
-/// dropped as soon as no later entry needs them, so memory stays bounded by a few
-/// frames plus the largest single file.
+/// with the checksum stored in the index, if it has one (see `check_file_checksum`).
+/// Entries without a checksum still force their frames to be decompressed.
+/// `entries` must be sorted by `(group_id, stream_offset)`. Frames are loaded in
+/// batches and dropped as soon as no later entry needs them, so memory stays
+/// bounded by a few frames plus the largest single file.
 fn verify_file_checksums(
     f: &mut File,
     frame_dir: &crate::format::frame_dir::FrameDir,
