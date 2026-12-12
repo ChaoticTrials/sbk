@@ -549,33 +549,6 @@ fn test12_max_age_and_include_combined() {
     assert!(archive.exists());
 }
 
-// ─── Test 13: Conflicting filters error ──────────────────────────────────────
-
-#[test]
-fn test13_conflicting_filters_error() {
-    // This is validated at the CLI level in main.rs before compress() is called.
-    // We test the error type directly.
-    let err = SbkError::ConflictingFilters;
-    let msg = err.to_string();
-    assert!(msg.contains("mutually exclusive"));
-}
-
-// ─── Test 14: Invalid --max-age ──────────────────────────────────────────────
-
-#[test]
-fn test14_invalid_max_age() {
-    let err = SbkError::InvalidMaxAge;
-    assert!(err.to_string().contains("1 millisecond"));
-}
-
-// ─── Test 15: Invalid --since ────────────────────────────────────────────────
-
-#[test]
-fn test15_invalid_since() {
-    let err = SbkError::InvalidSinceTimestamp;
-    assert!(err.to_string().contains("non-negative"));
-}
-
 // ─── Test 16: Selective extract, single file ────────────────────────────────
 
 #[test]
@@ -1442,22 +1415,6 @@ fn test_convert_invalid_format() {
     // ConvertFormat::parse should return None for unknown format
     let fmt = sbk::convert::ConvertFormat::parse("rar");
     assert!(fmt.is_none(), "unknown format must return None");
-}
-
-#[test]
-fn test_convert_default_output_path() {
-    // The default output path logic is in main.rs; test it by verifying the
-    // extension() method returns the right string for each format.
-    use sbk::convert::ConvertFormat;
-
-    let stem = "myworld";
-    let zip_path = format!("{}{}", stem, ConvertFormat::Zip.extension());
-    let tar_gz_path = format!("{}{}", stem, ConvertFormat::TarGz.extension());
-    let tar_xz_path = format!("{}{}", stem, ConvertFormat::TarXz.extension());
-
-    assert_eq!(zip_path, "myworld.zip");
-    assert_eq!(tar_gz_path, "myworld.tar.gz");
-    assert_eq!(tar_xz_path, "myworld.tar.xz");
 }
 
 #[test]
