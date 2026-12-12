@@ -635,6 +635,8 @@ Patterns for `sbk extract` follow the same glob syntax as the compression patter
 "**"                  everything (equivalent to sbk decompress)
 ```
 
+Every pattern other than `**` MUST match at least one index entry. If one or more do not, `sbk extract` exits with code 1 before writing any file, and the error names every unmatched pattern in the order given. This holds for any number of patterns, so a typo next to a pattern that matches is not silently ignored. `**` is exempt so that it succeeds on an empty archive, which `sbk decompress` relies on.
+
 ---
 
 ## 9. CLI Design

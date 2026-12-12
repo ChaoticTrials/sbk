@@ -640,11 +640,21 @@ pub fn find_glob<'a>(
     Ok(entries.iter().filter(|e| pat.matches(&e.path)).collect())
 }
 
-/// Find all entries matching any of the given glob patterns (used for extract).
+/// Entries selected by a set of extract patterns, plus the patterns that
+/// selected nothing.
+pub struct PatternMatches<'a> {
+    /// Entries matching at least one pattern, in index order.
+    pub entries: Vec<&'a IndexEntry>,
+    /// Patterns, in the order given, that matched no entry at all.
+    pub unmatched: Vec<&'a str>,
+}
+
+/// Find all entries matching any of the given glob patterns (used for extract)
+/// and report which patterns matched nothing.
 pub fn find_patterns<'a>(
     entries: &'a [IndexEntry],
-    patterns: &[String],
-) -> anyhow::Result<Vec<&'a IndexEntry>> {
+    patterns: &'a [String],
+) -> anyhow::Result<PatternMatches<'a>> {
     let pats: Vec<glob::Pattern> = patterns
         .iter()
         .map(|s| {
@@ -657,10 +667,30 @@ pub fn find_patterns<'a>(
         })
         .collect::<anyhow::Result<_>>()?;
 
-    Ok(entries
+    let mut pattern_matched = vec![false; pats.len()];
+    let mut selected = Vec::new();
+    for entry in entries {
+        let mut hit = false;
+        for (pat, matched) in pats.iter().zip(pattern_matched.iter_mut()) {
+            if pat.matches(&entry.path) {
+                *matched = true;
+                hit = true;
+            }
+        }
+        if hit {
+            selected.push(entry);
+        }
+    }
+    let unmatched = patterns
         .iter()
-        .filter(|e| pats.iter().any(|p| p.matches(&e.path)))
-        .collect())
+        .zip(&pattern_matched)
+        .filter(|(_, matched)| !**matched)
+        .map(|(pattern, _)| pattern.as_str())
+        .collect();
+    Ok(PatternMatches {
+        entries: selected,
+        unmatched,
+    })
 }
 
 #[cfg(test)]
@@ -1003,12 +1033,29 @@ mod tests {
             entry("playerdata/old/b.dat"),
             entry("stats/c.json"),
         ];
-        let matched = find_patterns(&entries, &["playerdata/*".to_string()]).unwrap();
-        let paths: Vec<&str> = matched.iter().map(|e| e.path.as_str()).collect();
+        let patterns = ["playerdata/*".to_string()];
+        let matched = find_patterns(&entries, &patterns).unwrap();
+        let paths: Vec<&str> = matched.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["playerdata/a.dat", "playerdata/old/b.dat"]);
 
         let matched = find_glob(&entries, "*.json").unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].path, "stats/c.json");
+    }
+
+    #[test]
+    fn find_patterns_reports_patterns_that_matched_no_entry() {
+        let entry = |path: &str| IndexEntry {
+            path: path.to_string(),
+            ..sample(3, None)
+        };
+        let entries = vec![entry("a.txt"), entry("sub/b.txt")];
+        let patterns = ["a.txt".to_string(), "nope".to_string(), "x/*".to_string()];
+
+        let matches = find_patterns(&entries, &patterns).unwrap();
+
+        let paths: Vec<&str> = matches.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["a.txt"]);
+        assert_eq!(matches.unmatched, ["nope", "x/*"]);
     }
 }

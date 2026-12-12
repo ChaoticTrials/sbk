@@ -126,17 +126,28 @@ where
     }
 
     // Match patterns
-    let matched = find_patterns(&all_entries, patterns)?;
+    let pattern_matches = find_patterns(&all_entries, patterns)?;
+
+    // A pattern that selects nothing is almost always a typo, so refuse before
+    // writing anything. "**" is exempt: it matches everything, including an
+    // empty archive, which `decompress` relies on.
+    let unmatched: Vec<String> = pattern_matches
+        .unmatched
+        .iter()
+        .filter(|p| **p != "**")
+        .map(|p| p.to_string())
+        .collect();
+    if !unmatched.is_empty() {
+        return Err(SbkError::NoMatch(unmatched).into());
+    }
+    let matched = pattern_matches.entries;
 
     // Path traversal guard: no matched entry may escape the output directory.
     for entry in &matched {
         validate_entry_path(&entry.path)?;
     }
     if matched.is_empty() {
-        if patterns.len() == 1 && patterns[0] != "**" {
-            return Err(SbkError::NoMatch(patterns[0].clone()).into());
-        }
-        // Empty match for "**" is valid (empty archive)
+        // Only "**" on an empty archive (or no patterns) gets here.
         return Ok(0);
     }
 

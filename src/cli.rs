@@ -137,7 +137,7 @@ pub enum Commands {
     Extract {
         /// Path to the SBK archive
         archive: PathBuf,
-        /// One or more exact paths or glob patterns
+        /// One or more exact paths or glob patterns; extraction fails if any pattern matches no file
         #[arg(required = true)]
         patterns: Vec<String>,
         /// Output directory (default: current dir)

@@ -22,8 +22,8 @@ pub enum SbkError {
     UnknownChunkCompression(u8),
     #[error("Invalid MCAP stream: {0}")]
     InvalidMcap(&'static str),
-    #[error("No files matched pattern '{0}'")]
-    NoMatch(String),
+    #[error("No files matched {}", describe_unmatched(.0))]
+    NoMatch(Vec<String>),
     #[error("Invalid glob pattern '{pattern}'")]
     InvalidPattern {
         pattern: String,
@@ -51,4 +51,15 @@ pub enum SbkError {
     OutputIsDirectory(std::path::PathBuf),
     #[error("I/O error")]
     Io(#[from] std::io::Error),
+}
+
+/// "pattern 'a'" for one pattern, "patterns 'a', 'b'" for several.
+fn describe_unmatched(patterns: &[String]) -> String {
+    let quoted: Vec<String> = patterns.iter().map(|p| format!("'{p}'")).collect();
+    let noun = if patterns.len() == 1 {
+        "pattern"
+    } else {
+        "patterns"
+    };
+    format!("{noun} {}", quoted.join(", "))
 }

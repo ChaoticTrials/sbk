@@ -104,7 +104,7 @@ sbk decompress <file.sbk> [-o <dir>] [-t <threads>]
 sbk extract <file.sbk> <pattern>... [-o <dir>]
 ```
 
-Patterns are glob expressions (e.g. `region/*.mca`, `level.dat`). `*` also matches `/`, so `region/*.mca` includes `region/sub/x.mca`.
+Patterns are glob expressions (e.g. `region/*.mca`, `level.dat`). `*` also matches `/`, so `region/*.mca` includes `region/sub/x.mca`. If any pattern other than `**` matches no file in the archive, `extract` fails and names the unmatched patterns without writing anything.
 
 ### Show archive info
 
