@@ -1,6 +1,7 @@
 use crate::checksum::hash;
 use crate::classify::Group;
 use crate::codec::Codec;
+use crate::display::escape_control_chars;
 use crate::error::SbkError;
 use crate::format::frame_dir::FrameDir;
 use std::io::{Read, Write};
@@ -243,7 +244,7 @@ pub fn validate_entries(
         if e.group_id > 3 {
             return Err(anyhow::anyhow!(
                 "index entry '{}' has invalid group_id {}",
-                e.path,
+                escape_control_chars(&e.path),
                 e.group_id
             ));
         }
@@ -253,7 +254,7 @@ pub fn validate_entries(
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "index entry '{}' stream range overflows (offset {} + size {})",
-                    e.path,
+                    escape_control_chars(&e.path),
                     e.stream_offset,
                     e.stream_raw_size
                 )
@@ -262,7 +263,7 @@ pub fn validate_entries(
         if end > frames_in_group * frame_size {
             return Err(anyhow::anyhow!(
                 "index entry '{}' stream range {}..{} exceeds group {} data ({} frame(s) × {} bytes)",
-                e.path,
+                escape_control_chars(&e.path),
                 e.stream_offset,
                 end,
                 e.group_id,
@@ -274,16 +275,22 @@ pub fn validate_entries(
     match find_path_conflict(entries, false) {
         None => Ok(()),
         Some(PathConflict::Root { path }) => Err(anyhow::anyhow!(
-            "archive entry path '{path}' names the output directory itself"
+            "archive entry path '{}' names the output directory itself",
+            escape_control_chars(path)
         )),
         Some(PathConflict::Duplicate { first, second }) if first == second => Err(anyhow::anyhow!(
-            "archive lists the path '{first}' more than once"
+            "archive lists the path '{}' more than once",
+            escape_control_chars(first)
         )),
         Some(PathConflict::Duplicate { first, second }) => Err(anyhow::anyhow!(
-            "archive paths '{first}' and '{second}' refer to the same file"
+            "archive paths '{}' and '{}' refer to the same file",
+            escape_control_chars(first),
+            escape_control_chars(second)
         )),
         Some(PathConflict::FileAndDirectory { file, nested }) => Err(anyhow::anyhow!(
-            "archive path '{file}' is both a file and a directory (it contains '{nested}')"
+            "archive path '{}' is both a file and a directory (it contains '{}')",
+            escape_control_chars(file),
+            escape_control_chars(nested)
         )),
     }
 }
@@ -299,15 +306,20 @@ pub fn validate_entries(
 /// letter case alone.
 pub fn case_collision_warning(entries: &[IndexEntry]) -> Option<String> {
     let detail = match find_path_conflict(entries, true)? {
-        PathConflict::Duplicate { first, second } => {
-            format!("archive paths '{first}' and '{second}' differ only by letter case")
-        }
-        PathConflict::FileAndDirectory { file, nested } => format!(
-            "archive path '{file}' is a file, but '{nested}' needs a directory of the same name apart from letter case"
+        PathConflict::Duplicate { first, second } => format!(
+            "archive paths '{}' and '{}' differ only by letter case",
+            escape_control_chars(first),
+            escape_control_chars(second)
         ),
-        PathConflict::Root { path } => {
-            format!("archive entry path '{path}' names the output directory itself")
-        }
+        PathConflict::FileAndDirectory { file, nested } => format!(
+            "archive path '{}' is a file, but '{}' needs a directory of the same name apart from letter case",
+            escape_control_chars(file),
+            escape_control_chars(nested)
+        ),
+        PathConflict::Root { path } => format!(
+            "archive entry path '{}' names the output directory itself",
+            escape_control_chars(path)
+        ),
     };
     Some(format!(
         "{detail}; on a case-insensitive file system they collide, so extraction may overwrite a file or fail"
@@ -602,22 +614,25 @@ fn validate_entry_path_for(path: &str, windows: bool) -> anyhow::Result<()> {
     if path.contains('\\') {
         return Err(anyhow::anyhow!(
             "archive entry path contains a backslash: {}",
-            path
+            escape_control_chars(path)
         ));
     }
     if path.starts_with('/') || std::path::Path::new(path).is_absolute() {
-        return Err(anyhow::anyhow!("archive entry has absolute path: {}", path));
+        return Err(anyhow::anyhow!(
+            "archive entry has absolute path: {}",
+            escape_control_chars(path)
+        ));
     }
     if path.split('/').any(|c| c == "..") {
         return Err(anyhow::anyhow!(
             "archive entry path contains '..': {}",
-            path
+            escape_control_chars(path)
         ));
     }
     if windows && path.contains(':') {
         return Err(anyhow::anyhow!(
             "archive entry path contains ':' (drive or stream): {}",
-            path
+            escape_control_chars(path)
         ));
     }
     Ok(())

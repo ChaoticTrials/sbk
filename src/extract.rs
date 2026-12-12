@@ -11,6 +11,7 @@ use rayon::prelude::*;
 use crate::checksum::hash;
 use crate::classify::Group;
 use crate::codec;
+use crate::display::escape_path;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::{open_archive, validate_counts};
@@ -31,6 +32,14 @@ fn file_time_from_unix_ms(mtime_ms: i64) -> filetime::FileTime {
     )
 }
 
+fn unrestorable_mtime_warning(path: &Path, mtime_ms: i64) -> String {
+    format!(
+        "Warning: could not restore the modification time of {} ({} ms is out of range for this system)",
+        escape_path(path),
+        mtime_ms
+    )
+}
+
 /// Applies the archived modification time to an extracted file. A timestamp the
 /// platform cannot represent (a hostile or foreign archive can store any `i64`)
 /// is reported and skipped: the file contents are already verified and written,
@@ -42,18 +51,14 @@ fn restore_mtime(path: &Path, mtime_ms: i64, warn: bool) -> anyhow::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
             if warn {
-                eprintln!(
-                    "Warning: could not restore the modification time of {} ({} ms is out of range for this system)",
-                    path.display(),
-                    mtime_ms
-                );
+                eprintln!("{}", unrestorable_mtime_warning(path, mtime_ms));
             }
             Ok(())
         }
         Err(e) => Err(e).with_context(|| {
             format!(
                 "failed to set the modification time of '{}'",
-                path.display()
+                escape_path(path)
             )
         }),
     }
@@ -430,6 +435,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrestorable_mtime_warning_escapes_control_characters_in_the_path() {
+        let warning = unrestorable_mtime_warning(Path::new("out/a\x1b[2J.txt"), i64::MAX);
+        assert!(warning.contains("out/a\\u{1b}[2J.txt"), "{warning}");
+        assert!(!warning.contains('\x1b'), "{warning:?}");
+    }
 
     #[test]
     fn file_time_uses_floor_semantics_before_the_epoch() {

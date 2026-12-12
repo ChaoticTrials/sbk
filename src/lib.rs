@@ -5,6 +5,7 @@ pub mod codec;
 pub mod compress;
 pub mod convert;
 pub mod decompress;
+pub mod display;
 pub mod error;
 pub mod extract;
 pub mod filter;

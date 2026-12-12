@@ -435,6 +435,8 @@ The same algorithm applies uniformly to **all frames and the index block**. Ther
 - after decompressing the index, any `IndexEntry` with `group_id > 3`, with `stream_offset + stream_raw_size` overflowing `u64`, or whose byte range extends beyond the total uncompressed frame span of its group
 - a stream slice that the decompressed frames cannot fill: the bytes joined from the frames of an entry's range must number exactly `stream_raw_size`
 
+Entry paths are accepted with any control characters, which are legal in Linux file names, but they are untrusted text: wherever a path read from an archive is shown (the `info --list` tree, warnings, and error messages), control characters are displayed as escapes (`\n`, `\r`, `\t`, or `\u{hex}`; Unicode bidirectional formatting characters and line or paragraph separators are escaped the same way) and never reach the terminal raw. This also covers names read from a zip or tar archive by `convert`. This affects display only; stored names and extracted file names are unchanged.
+
 ### 6.4 Frame Directory (at `frame_dir_offset`)
 
 Flat list of per-frame metadata for all four groups, in group order 0–3. Enables O(1) seeking to any frame.

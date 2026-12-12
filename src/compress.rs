@@ -8,6 +8,7 @@ use walkdir::WalkDir;
 use crate::checksum::hash;
 use crate::classify::{Group, classify};
 use crate::codec::{self, Codec};
+use crate::display::{escape_control_chars, escape_path};
 use crate::error::SbkError;
 use crate::filter::{CompressOptions, FilterMode, accept, capture_now_ms};
 use crate::format::frame_dir::{FrameDir, FrameEntry, write_frame_dir};
@@ -71,11 +72,13 @@ fn unsupported_name_reason(rel: &str) -> Option<&'static str> {
 /// Warning for a file whose preprocessing failed and that is stored RAW instead.
 /// Uses the alternate format so wrapped causes are shown, not only the outermost context.
 fn preprocess_fallback_warning(group: Group, rel_path: &str, err: &anyhow::Error) -> String {
+    let rel_path = escape_control_chars(rel_path);
     format!("Warning: {group:?} preprocess failed for {rel_path}: {err:#}; storing file raw")
 }
 
 fn warn_vanished(quiet: bool, path: &str) {
     if !quiet {
+        let path = escape_control_chars(path);
         eprintln!("Warning: skipping {path} (it was deleted or renamed before it could be read)");
     }
 }
@@ -131,7 +134,7 @@ fn files_not_archived_error(mut failures: Vec<FailedFile>) -> SbkError {
     let mut details = failures
         .iter()
         .take(MAX_REPORTED_FAILURES)
-        .map(|f| format!("  {}: {}", f.path, f.reason))
+        .map(|f| format!("  {}: {}", escape_control_chars(&f.path), f.reason))
         .collect::<Vec<_>>()
         .join("\n");
     if count > MAX_REPORTED_FAILURES {
@@ -285,7 +288,7 @@ where
             if !opts.quiet {
                 eprintln!(
                     "Warning: skipping symlink {} (symlinks are not archived)",
-                    entry.path().display()
+                    escape_path(entry.path())
                 );
             }
             total_scanned += 1;
@@ -315,7 +318,7 @@ where
             if !opts.quiet {
                 eprintln!(
                     "Warning: skipping {} (file names that are not valid UTF-8 cannot be archived)",
-                    rel_os.display()
+                    escape_path(rel_os)
                 );
             }
             unsupported += 1;
@@ -327,7 +330,10 @@ where
         // index also stores each path length as a `u16`.
         if let Some(reason) = unsupported_name_reason(&rel) {
             if !opts.quiet {
-                eprintln!("Warning: skipping {} ({reason})", rel);
+                eprintln!(
+                    "Warning: skipping {} ({reason})",
+                    escape_control_chars(&rel)
+                );
             }
             unsupported += 1;
             continue;
@@ -340,7 +346,10 @@ where
             && abs_path.canonicalize().is_ok_and(|p| &p == out_abs)
         {
             if !opts.quiet {
-                eprintln!("Warning: skipping {} (it is the output archive)", rel);
+                eprintln!(
+                    "Warning: skipping {} (it is the output archive)",
+                    escape_control_chars(&rel)
+                );
             }
             filtered_out += 1;
             continue;

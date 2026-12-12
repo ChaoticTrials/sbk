@@ -8,6 +8,7 @@ use anyhow::Context;
 use crate::checksum::hash;
 use crate::classify::Group;
 use crate::codec;
+use crate::display::{escape_control_chars, escape_path};
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::{open_archive, validate_counts};
@@ -96,14 +97,17 @@ pub fn convert_to_sbk(
                 // Zip-slip guard: `enclosed_name()` rejects absolute paths and
                 // `..` components that would escape the extraction directory.
                 let rel_path = entry.enclosed_name().ok_or_else(|| {
-                    anyhow::anyhow!("zip entry has unsafe path: '{}'", entry.name())
+                    anyhow::anyhow!(
+                        "zip entry has unsafe path: '{}'",
+                        escape_control_chars(entry.name())
+                    )
                 })?;
                 let out_path = temp_dir.path().join(rel_path);
                 if let Some(parent) = out_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 let mut out_file = File::create(&out_path)
-                    .with_context(|| format!("failed to create '{}'", out_path.display()))?;
+                    .with_context(|| format!("failed to create '{}'", escape_path(&out_path)))?;
                 std::io::copy(&mut entry, &mut out_file)?;
                 drop(out_file);
                 // Restore the entry's mtime so it survives into the SBK
@@ -112,7 +116,7 @@ pub fn convert_to_sbk(
                 if let Some(secs) = zip_entry_unix_seconds(&entry) {
                     let ft = filetime::FileTime::from_unix_time(secs, 0);
                     filetime::set_file_mtime(&out_path, ft).with_context(|| {
-                        format!("failed to set mtime on '{}'", out_path.display())
+                        format!("failed to set mtime on '{}'", escape_path(&out_path))
                     })?;
                 }
             }
@@ -211,7 +215,7 @@ fn unpack_tar_strict<R: Read>(mut tar: tar::Archive<R>, dst: &Path) -> anyhow::R
 }
 
 fn unpack_entry_in<R: Read>(entry: &mut tar::Entry<'_, R>, dst: &Path) -> anyhow::Result<()> {
-    let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
+    let name = escape_control_chars(&String::from_utf8_lossy(&entry.path_bytes())).into_owned();
     let unpacked = entry
         .unpack_in(dst)
         .with_context(|| format!("failed to unpack tar entry '{name}'"))?;
@@ -390,7 +394,9 @@ pub fn convert_from_sbk(
         )?;
         check_file_checksum(e, &preprocessed)?;
         let reconstructed = reconstruct_bytes(e.group_id, &preprocessed, header.format_version)
-            .with_context(|| format!("failed to reconstruct '{}'", e.path))?;
+            .with_context(|| {
+                format!("failed to reconstruct '{}'", escape_control_chars(&e.path))
+            })?;
         sink.add(e, &reconstructed)?;
 
         // Evict frames no later entry needs: with entries sorted by

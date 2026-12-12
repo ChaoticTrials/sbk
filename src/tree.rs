@@ -1,3 +1,4 @@
+use crate::display::escape_control_chars;
 use crate::format::index::IndexEntry;
 
 pub(crate) enum TreeNode {
@@ -88,7 +89,7 @@ fn sort_tree(node: &mut TreeNode) {
 }
 
 pub(crate) fn print(root: &TreeNode, world_name: &str) {
-    println!("{}/", world_name);
+    println!("{}/", escape_control_chars(world_name));
     if let TreeNode::Dir { children, .. } = root {
         print_children(children, "");
     }
@@ -102,7 +103,7 @@ fn print_children(children: &[TreeNode], prefix: &str) {
 
         match node {
             TreeNode::Dir { name, children } => {
-                println!("{}{}{}/", prefix, connector, name);
+                println!("{}{}{}/", prefix, connector, escape_control_chars(name));
                 print_children(children, &format!("{}{}", prefix, extension));
             }
             TreeNode::File {
@@ -114,7 +115,11 @@ fn print_children(children: &[TreeNode], prefix: &str) {
                 let size_str = human_size(*original_size);
                 println!(
                     "{}{}{:<40} {:<4}  {:>8}",
-                    prefix, connector, name, group_str, size_str
+                    prefix,
+                    connector,
+                    escape_control_chars(name),
+                    group_str,
+                    size_str
                 );
             }
         }

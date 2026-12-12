@@ -161,7 +161,10 @@ fn verify_file_checksums(
         }
         let bytes = slice_from_frames(&cache, g, e.stream_offset, e.stream_raw_size, frame_size)?;
         if check_file_checksum(e, &bytes).is_err() {
-            eprintln!("File checksum mismatch: {}", e.path);
+            eprintln!(
+                "File checksum mismatch: {}",
+                crate::display::escape_control_chars(&e.path)
+            );
             all_ok = false;
         }
         match entries.get(idx + 1) {
