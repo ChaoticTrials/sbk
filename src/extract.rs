@@ -14,6 +14,7 @@ use crate::checksum::{Hasher, hash};
 use crate::classify::Group;
 use crate::codec;
 use crate::display::escape_path;
+use crate::entry_stream;
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::{open_archive, validate_counts};
@@ -214,8 +215,7 @@ where
     // with its size. Every other entry is rebuilt in memory from cached frames:
     // an entry of at most one frame spans at most two, and the MCA, NBT and JSON
     // groups are reconstructed from their whole preprocessed stream.
-    let is_streamed =
-        |e: &IndexEntry| e.group_id == Group::Raw as u8 && e.stream_raw_size > frame_size;
+    let is_streamed = |e: &IndexEntry| entry_stream::is_streamed(e, frame_size);
     let streamed_indices: Vec<usize> = matched
         .iter()
         .enumerate()

@@ -604,6 +604,17 @@ Stage 3 [streamed entries one at a time, others parallel per file]   — reconst
   for RAW data, plus the stream and reconstructed copy of each of up to N
   MCA, NBT or JSON entries being rebuilt at once.
 
+  `sbk verify` and `sbk convert` (SBK to zip or tar) treat the same entries
+  the same way: a RAW entry larger than one frame is read in batches of N
+  frames and hashed (`verify`) or copied into the output archive (`convert`)
+  while xxHash32 is computed, never held whole in memory. A frame shared with a
+  neighboring entry is decompressed once for each of them. `convert` compares
+  the checksum as the bytes are written, so a mismatch fails the conversion and
+  the `.part` file is discarded. An output that is written directly (not a
+  regular file) cannot be discarded, so the entry is read and checked once
+  before any of it is written. MCA, NBT and JSON
+  entries are still rebuilt from their whole preprocessed stream.
+
 Stage 3a [parallel, per chunk within one MCA reconstruction]
   Inside reconstruct_mca(), zlib re-compression of all chunks is parallel.
 ```
@@ -731,6 +742,8 @@ NOTES:
   sbk convert detects the input format from the file extension (.sbk, .zip, .tar.gz, .tar.xz).
     SBK → other: streams entries in stream order (group, then stream offset) with a bounded
     frame cache, so output archive member order may differ from path order.
+    A RAW entry larger than one frame is streamed in batches of frames, so memory does not
+    grow with its size; MCA, NBT and JSON entries are rebuilt in memory.
     The output is finished completely (zip central directory, or tar end blocks plus the
     final gzip/xz block and trailer) and synced to disk before success is reported; a write
     error at any point, including the last byte, makes the command exit non-zero.

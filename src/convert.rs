@@ -11,11 +11,13 @@ use crate::checksum::hash;
 use crate::classify::Group;
 use crate::codec;
 use crate::display::{escape_control_chars, escape_path};
+use crate::entry_stream::{StreamRangeReader, is_streamed};
 use crate::error::SbkError;
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::{open_archive, validate_counts};
 use crate::format::index::{
-    IndexEntry, check_file_checksum, read_index, validate_entries, validate_entry_path,
+    IndexEntry, check_file_checksum, check_streamed_checksum, read_index, validate_entries,
+    validate_entry_path,
 };
 use crate::part_file::{PartFile, resolve_symlinks};
 use crate::preprocess::{mca::reconstruct_mca_bytes, nbt::reconstruct_nbt_bytes};
@@ -298,21 +300,26 @@ pub fn convert_from_sbk(
 
     // Stage 2: stream entries into the target archive with bounded memory.
     //
-    // Entries are processed in (group_id, stream_offset) order — the order
-    // their bytes appear in the frame streams — so frames can be loaded once,
+    // Entries are processed in (group_id, stream_offset) order, the order
+    // their bytes appear in the frame streams, so frames can be loaded once,
     // in batches of `threads`, and evicted as soon as no later entry needs
-    // them. Peak memory is O(threads × frame_size) plus the largest single
-    // file, not O(archive). Note this writes archive members in stream order,
-    // which may differ from the index (path) order.
+    // them. A RAW entry larger than one frame is read straight from its frames
+    // into the output, a batch at a time, and checksummed on the way. Memory is
+    // therefore O(threads x frame_size) plus the preprocessed stream and the
+    // reconstructed copy of the largest MCA, NBT or JSON entry, not O(archive).
+    // Note this writes archive members in stream order, which may differ from
+    // the index (path) order.
     let mut sorted_entries: Vec<IndexEntry> = all_entries.clone();
     sorted_entries.sort_by(|a, b| {
         (a.group_id, a.stream_offset, &a.path).cmp(&(b.group_id, b.stream_offset, &b.path))
     });
 
-    // Ordered load schedule of all unique frames needed.
+    // Ordered load schedule of all unique frames needed by entries that are held
+    // in memory. A streamed entry reads its own frames (see `is_streamed`), so a
+    // frame it shares with a neighbor is decompressed once for each of them.
     let mut needed_set: HashSet<(u8, u32)> = HashSet::new();
     for entry in &sorted_entries {
-        if entry.stream_raw_size == 0 {
+        if entry.stream_raw_size == 0 || is_streamed(entry, frame_size) {
             continue;
         }
         let start = (entry.stream_offset / frame_size) as u32;
@@ -358,45 +365,67 @@ pub fn convert_from_sbk(
     let mut cursor = 0usize; // next unloaded frame in `needed_frames`
 
     for (idx, e) in sorted_entries.iter().enumerate() {
-        // Load frame batches until this entry's last frame is cached. Frames
-        // are loaded in sorted order, matching the sorted entry order, so the
-        // entry's earlier frames are already cached (or still retained).
-        if e.stream_raw_size > 0 {
-            let end_frame = ((e.stream_offset + e.stream_raw_size - 1) / frame_size) as u32;
-            let last_key = (e.group_id, end_frame);
-            while !cache.contains_key(&last_key) {
-                if cursor >= needed_frames.len() {
-                    return Err(anyhow::anyhow!(
-                        "frame ({},{}) missing from load schedule (corrupt index?)",
-                        last_key.0,
-                        last_key.1
-                    ));
+        if is_streamed(e, frame_size) {
+            if part_file.is_none() {
+                // Output written directly (a pipe or device) cannot be discarded
+                // afterwards, so the checksum is confirmed before the first byte
+                // of the entry is sent.
+                let mut check =
+                    StreamRangeReader::new(&mut f, &frame_dir, &*codec, e, frame_size, batch_size);
+                if let Err(error) = std::io::copy(&mut check, &mut std::io::sink()) {
+                    return Err(check.take_error().unwrap_or_else(|| error.into()));
                 }
-                let end = (cursor + batch_size).min(needed_frames.len());
-                load_frame_batch(
-                    &mut f,
-                    &frame_dir,
-                    &*codec,
-                    &needed_frames[cursor..end],
-                    &mut cache,
-                )?;
-                cursor = end;
+                check_streamed_checksum(e, check.checksum())?;
             }
-        }
+            let mut reader =
+                StreamRangeReader::new(&mut f, &frame_dir, &*codec, e, frame_size, batch_size);
+            if let Err(error) = sink.add(e, e.stream_raw_size, &mut reader) {
+                return Err(reader.take_error().unwrap_or(error));
+            }
+            // Output with a `.part` file is discarded on failure, so it is checked
+            // while it is written.
+            check_streamed_checksum(e, reader.checksum())?;
+        } else {
+            // Load frame batches until this entry's last frame is cached. Frames
+            // are loaded in sorted order, matching the sorted entry order, so the
+            // entry's earlier frames are already cached (or still retained).
+            if e.stream_raw_size > 0 {
+                let end_frame = ((e.stream_offset + e.stream_raw_size - 1) / frame_size) as u32;
+                let last_key = (e.group_id, end_frame);
+                while !cache.contains_key(&last_key) {
+                    if cursor >= needed_frames.len() {
+                        return Err(anyhow::anyhow!(
+                            "frame ({},{}) missing from load schedule (corrupt index?)",
+                            last_key.0,
+                            last_key.1
+                        ));
+                    }
+                    let end = (cursor + batch_size).min(needed_frames.len());
+                    load_frame_batch(
+                        &mut f,
+                        &frame_dir,
+                        &*codec,
+                        &needed_frames[cursor..end],
+                        &mut cache,
+                    )?;
+                    cursor = end;
+                }
+            }
 
-        let preprocessed = slice_from_frames(
-            &cache,
-            e.group_id,
-            e.stream_offset,
-            e.stream_raw_size,
-            frame_size,
-        )?;
-        check_file_checksum(e, &preprocessed)?;
-        let reconstructed = reconstruct_bytes(e.group_id, &preprocessed, header.format_version)
-            .with_context(|| {
-                format!("failed to reconstruct '{}'", escape_control_chars(&e.path))
-            })?;
-        sink.add(e, &reconstructed)?;
+            let preprocessed = slice_from_frames(
+                &cache,
+                e.group_id,
+                e.stream_offset,
+                e.stream_raw_size,
+                frame_size,
+            )?;
+            check_file_checksum(e, &preprocessed)?;
+            let reconstructed = reconstruct_bytes(e.group_id, &preprocessed, header.format_version)
+                .with_context(|| {
+                    format!("failed to reconstruct '{}'", escape_control_chars(&e.path))
+                })?;
+            sink.add(e, reconstructed.len() as u64, &mut reconstructed.as_slice())?;
+        }
 
         // Evict frames no later entry needs: with entries sorted by
         // (group_id, stream_offset), every frame of an earlier group and
@@ -510,7 +539,8 @@ pub(crate) fn load_frame_batch(
 
 /// Streaming sink over the supported target archive writers.
 trait EntrySink {
-    fn add(&mut self, entry: &IndexEntry, data: &[u8]) -> anyhow::Result<()>;
+    /// Adds `entry` to the archive with its `len` content bytes read from `data`.
+    fn add(&mut self, entry: &IndexEntry, len: u64, data: &mut dyn Read) -> anyhow::Result<()>;
     fn finish(self: Box<Self>) -> anyhow::Result<()>;
 }
 
@@ -630,7 +660,7 @@ fn zip_entry_needs_large_file(len: u64) -> bool {
 }
 
 impl EntrySink for ZipSink {
-    fn add(&mut self, entry: &IndexEntry, data: &[u8]) -> anyhow::Result<()> {
+    fn add(&mut self, entry: &IndexEntry, len: u64, data: &mut dyn Read) -> anyhow::Result<()> {
         use zip::CompressionMethod;
         use zip::write::SimpleFileOptions;
 
@@ -638,7 +668,7 @@ impl EntrySink for ZipSink {
             .compression_method(CompressionMethod::Deflated)
             .compression_level(Some(self.level as i64))
             .last_modified_time(mtime_to_zip_datetime(entry.mtime_ms))
-            .large_file(zip_entry_needs_large_file(data.len() as u64))
+            .large_file(zip_entry_needs_large_file(len))
             .into_full_options();
         if let Some(secs) = extended_timestamp_seconds(entry.mtime_ms) {
             let mut field = [0u8; 5];
@@ -651,7 +681,7 @@ impl EntrySink for ZipSink {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("zip archive was already finished"))?;
         writer.start_file(&entry.path, opts)?;
-        writer.write_all(data)?;
+        std::io::copy(data, writer)?;
         Ok(())
     }
 
@@ -695,9 +725,9 @@ struct TarSink<W: FinishStream> {
 }
 
 impl<W: FinishStream> EntrySink for TarSink<W> {
-    fn add(&mut self, entry: &IndexEntry, data: &[u8]) -> anyhow::Result<()> {
+    fn add(&mut self, entry: &IndexEntry, len: u64, data: &mut dyn Read) -> anyhow::Result<()> {
         let mut header = tar::Header::new_gnu();
-        header.set_size(data.len() as u64);
+        header.set_size(len);
         // mtime in seconds; clamp negatives to 0
         let mtime_secs = if entry.mtime_ms >= 0 {
             (entry.mtime_ms / 1000) as u64

@@ -5,9 +5,12 @@ use std::path::Path;
 use crate::checksum::hash;
 use crate::codec;
 use crate::convert::load_frame_batch;
+use crate::entry_stream::{StreamRangeReader, is_streamed};
 use crate::format::frame_dir::read_frame_dir;
 use crate::format::header::{open_archive, validate_counts};
-use crate::format::index::{check_file_checksum, read_index, validate_entries};
+use crate::format::index::{
+    IndexEntry, check_file_checksum, check_streamed_checksum, read_index, validate_entries,
+};
 use crate::solid::extractor::slice_from_frames;
 use std::collections::HashMap;
 
@@ -128,8 +131,10 @@ pub fn verify(archive: &Path, threads: usize) -> anyhow::Result<bool> {
 /// with the checksum stored in the index, if it has one (see `check_file_checksum`).
 /// Entries without a checksum still force their frames to be decompressed.
 /// `entries` must be sorted by `(group_id, stream_offset)`. Frames are loaded in
-/// batches and dropped as soon as no later entry needs them, so memory stays
-/// bounded by a few frames plus the largest single file.
+/// batches and dropped as soon as no later entry needs them. A RAW entry larger
+/// than one frame is hashed batch by batch without being held in memory, so
+/// memory stays bounded by a few frames plus the preprocessed stream of the
+/// largest MCA, NBT or JSON entry.
 fn verify_file_checksums(
     f: &mut File,
     frame_dir: &crate::format::frame_dir::FrameDir,
@@ -146,21 +151,30 @@ fn verify_file_checksums(
     for (idx, e) in entries.iter().enumerate() {
         let g = e.group_id;
         let frame_count = frame_dir.groups[g as usize].len() as u32;
-        if e.stream_raw_size > 0 {
-            let start_frame = (e.stream_offset / frame_size) as u32;
-            let end_frame = ((e.stream_offset + e.stream_raw_size - 1) / frame_size) as u32;
-            // Frames before this entry that no entry needs are never decompressed.
-            next_frame[g as usize] = next_frame[g as usize].max(start_frame);
-            while next_frame[g as usize] <= end_frame {
-                let start = next_frame[g as usize];
-                let batch_end = (start + batch_size as u32).min(frame_count);
-                let keys: Vec<(u8, u32)> = (start..batch_end).map(|fi| (g, fi)).collect();
-                load_frame_batch(f, frame_dir, codec, &keys, &mut cache)?;
-                next_frame[g as usize] = batch_end;
+        let matches = if is_streamed(e, frame_size) {
+            // The entry reads its own frames and leaves the loader where it was:
+            // neighbors, including ones whose range overlaps this entry, load
+            // the frames they need themselves.
+            streamed_checksum_matches(f, frame_dir, codec, frame_size, e, batch_size)?
+        } else {
+            if e.stream_raw_size > 0 {
+                let start_frame = (e.stream_offset / frame_size) as u32;
+                let end_frame = ((e.stream_offset + e.stream_raw_size - 1) / frame_size) as u32;
+                // Frames before this entry that no entry needs are never decompressed.
+                next_frame[g as usize] = next_frame[g as usize].max(start_frame);
+                while next_frame[g as usize] <= end_frame {
+                    let start = next_frame[g as usize];
+                    let batch_end = (start + batch_size as u32).min(frame_count);
+                    let keys: Vec<(u8, u32)> = (start..batch_end).map(|fi| (g, fi)).collect();
+                    load_frame_batch(f, frame_dir, codec, &keys, &mut cache)?;
+                    next_frame[g as usize] = batch_end;
+                }
             }
-        }
-        let bytes = slice_from_frames(&cache, g, e.stream_offset, e.stream_raw_size, frame_size)?;
-        if check_file_checksum(e, &bytes).is_err() {
+            let bytes =
+                slice_from_frames(&cache, g, e.stream_offset, e.stream_raw_size, frame_size)?;
+            check_file_checksum(e, &bytes).is_ok()
+        };
+        if !matches {
             eprintln!(
                 "File checksum mismatch: {}",
                 crate::display::escape_control_chars(&e.path)
@@ -178,4 +192,21 @@ fn verify_file_checksums(
         }
     }
     Ok(all_ok)
+}
+
+/// Hashes `entry`'s stream one batch of frames at a time, without holding the
+/// whole stream, and compares it with the entry's stored checksum.
+fn streamed_checksum_matches(
+    f: &mut File,
+    frame_dir: &crate::format::frame_dir::FrameDir,
+    codec: &dyn crate::codec::Codec,
+    frame_size: u64,
+    entry: &IndexEntry,
+    batch_size: usize,
+) -> anyhow::Result<bool> {
+    let mut reader = StreamRangeReader::new(f, frame_dir, codec, entry, frame_size, batch_size);
+    if let Err(error) = std::io::copy(&mut reader, &mut std::io::sink()) {
+        return Err(reader.take_error().unwrap_or_else(|| error.into()));
+    }
+    Ok(check_streamed_checksum(entry, reader.checksum()).is_ok())
 }

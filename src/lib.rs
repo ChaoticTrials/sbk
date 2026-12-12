@@ -6,6 +6,7 @@ pub mod compress;
 pub mod convert;
 pub mod decompress;
 pub mod display;
+mod entry_stream;
 pub mod error;
 pub mod extract;
 pub mod filter;
